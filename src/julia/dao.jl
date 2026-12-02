@@ -1,6 +1,7 @@
 module dao
 
-export  daoShmOpen, daoShmSetData, daoShmSetDataPart, daoShmSetDataPartFinalize, daoShmCreate, daoShmWait, daoShmWaitSem, daoShmWaitCounter, daoShmGetCounter, daoShmClose
+export  daoShmOpen, daoShmSetData, daoShmSetDataPart, daoShmSetDataPartFinalize, daoShmCreate, daoShmWait, daoShmWaitSem, daoShmWaitCounter, daoShmGetCounter, daoShmClose,
+        daoShmIsStale, daoShmReattachKeep
 
 
 # Basic type definitions for clarity and consistency
@@ -245,6 +246,19 @@ function daoShmGetCounter(image::Ptr{IMAGE})
 end
 
 # daoShmClose wrapper
+function daoShmIsStale(image::Ptr{IMAGE})
+    return ccall((:daoShmIsStale, libda), Cint, (Ptr{IMAGE},), image)
+end
+
+# the new handle in image, the previous one (not closed) in old
+function daoShmReattachKeep(image::Ptr{IMAGE}, old::Ptr{IMAGE})
+    return ccall((:daoShmReattachKeep, libda), Int8, (Ptr{IMAGE}, Ptr{IMAGE}), image, old)
+end
+
+function daoShmAutoReattachDefault()
+    return ccall((:daoShmAutoReattachDefault, libda), Cint, ())
+end
+
 function daoShmClose(image::Ptr{IMAGE})
     result = ccall((:daoShmClose, libda), Cint,
                    (Ptr{IMAGE},), image)
@@ -326,7 +340,7 @@ function create_shm(name, data)
     return image
 end
 
-function connect_shm(name)
+function connect_shm(name; auto_reattach::Bool=daoShmAutoReattachDefault() != 0)
     # Connect to an existing SHM
     # create reference to an IMAGE
     image = new_image();
@@ -336,8 +350,75 @@ function connect_shm(name)
     shm=dao.daoShmOpen(name, image_ptr);
     if shm == 0
         close_when_freed(image)
+        _follow[image] = FollowState(0.0, 0, auto_reattach)
     end
     return image
+end
+
+# ---------------------------------------------------------------------------
+# Following a SHM recreated by a pipeline restart (the SHM removed and made
+# again). A SHM attached with shm(name) / connect_shm does it by itself: get_data,
+# set_data and get_counter check, at most once per second (one clock read
+# otherwise), whether the path now names a new file, and re-open it. Off with
+# connect_shm(name; auto_reattach=false), set_auto_reattach(image, false) or
+# DAO_SHM_AUTO_REATTACH=0. A SHM created here (the writer) never does.
+#
+# get_data returns a view into the SHM (no copy): arrays read before a re-open
+# still point into the old mapping, so the old mapping is kept (retired), not
+# closed. release_retired() closes the retired ones, once none of those arrays
+# is used any more.
+# ---------------------------------------------------------------------------
+
+mutable struct FollowState
+    next_check::Float64
+    generation::Int
+    auto::Bool
+end
+
+const _follow = WeakKeyDict{Any, FollowState}()
+const _retired = Any[]             # old handles kept open: earlier views use them
+
+function set_auto_reattach(image, on::Bool)
+    st = get!(() -> FollowState(0.0, 0, on), _follow, image)
+    st.auto = on
+    return nothing
+end
+
+# bumped by each re-open: shape, type and counter may have changed
+generation(image) = (st = get(_follow, image, nothing); st === nothing ? 0 : st.generation)
+
+# true if the file at the SHM's path is no longer the one this handle maps
+is_stale(image) = daoShmIsStale(Base.unsafe_convert(Ptr{dao.IMAGE}, image)) != 0
+
+# re-open from the path if stale (or always, force): true if re-opened, false if
+# not needed or not possible yet (file absent or still being created)
+function reattach(image; force::Bool=false)
+    ptr = Base.unsafe_convert(Ptr{dao.IMAGE}, image)
+    (force || daoShmIsStale(ptr) != 0) || return false
+    old = new_image()
+    daoShmReattachKeep(ptr, Base.unsafe_convert(Ptr{dao.IMAGE}, old)) == 0 || return false
+    push!(_retired, old)
+    get!(() -> FollowState(0.0, 0, false), _follow, image).generation += 1
+    return true
+end
+
+# close the old mappings kept by re-opens: only once no array read before is used
+function release_retired()
+    for old in _retired
+        dao.daoShmClose(Base.unsafe_convert(Ptr{dao.IMAGE}, old))
+    end
+    empty!(_retired)
+    return nothing
+end
+
+@inline function follow!(image)
+    st = get(_follow, image, nothing)
+    (st === nothing || !st.auto) && return
+    now = time()
+    now < st.next_check && return
+    st.next_check = now + 1.0
+    reattach(image)
+    return
 end
 
 function get_metadata(image)
@@ -346,6 +427,7 @@ function get_metadata(image)
 end
 
 function get_counter(image)
+    follow!(image)
     metadata = get_metadata(image);
     return Int(metadata.cnt0)
 end
@@ -365,6 +447,7 @@ end
 
 # semNb: the semaphore to wait on; -1 (default): one of this image's own, no other reader waits on it
 function get_data(image, ;check::Bool=false, semNb::Int=-1, spin::Bool=false)
+    follow!(image)
     if check == true
         # get the pointer
         image_ptr =  Base.unsafe_convert(Ptr{dao.IMAGE}, image);
@@ -409,6 +492,7 @@ function get_data(image, ;check::Bool=false, semNb::Int=-1, spin::Bool=false)
 end
 
 function set_data(image, data)
+    follow!(image)
     metadata = get_metadata(image);
     atype = Int(metadata.atype)
     # get axis size

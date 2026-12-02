@@ -58,8 +58,19 @@ impl DaoType for f64 { const ATYPE: DataType = DataType::Double; }
 /// A handle to a dao SHM image, created with [`Shm::create`] or attached to
 /// an existing one with [`Shm::open`]. The SHM is detached (not deleted;
 /// see daoShmClose) when this is dropped.
+///
+/// A SHM attached with [`Shm::open`] follows a pipeline restart by itself (the
+/// SHM removed and made again): `get_data`, `set_data`, `counter`, `wait` and
+/// `wait_sem` check, at most once per second, whether the path now names a new
+/// file and re-open it (`daoShmFollow`). Turn it off with
+/// [`Shm::set_auto_reattach`] or `DAO_SHM_AUTO_REATTACH=0`. A SHM made with
+/// [`Shm::create`] (the writer) never does. The borrow checker guarantees no
+/// slice from `get_data` is alive when the old mapping is released.
 pub struct Shm {
     image: Box<sys::IMAGE>,
+    auto_reattach: bool,
+    next_check: f64,
+    generation: u64,
 }
 
 impl Shm {
@@ -84,7 +95,11 @@ impl Shm {
                 0, // NBkw
             )
         };
-        if result == 0 { Ok(Shm { image }) } else { Err(result as i8) }
+        if result == 0 {
+            Ok(Shm { image, auto_reattach: false, next_check: 0.0, generation: 0 })
+        } else {
+            Err(result as i8)
+        }
     }
 
     /// Attach to an existing SHM at `name`.
@@ -92,11 +107,58 @@ impl Shm {
         let mut image: Box<sys::IMAGE> = Box::new(unsafe { std::mem::zeroed() });
         let cname = CString::new(name).expect("SHM name must not contain a NUL byte");
         let result = unsafe { sys::daoShmOpen(cname.as_ptr(), &mut *image) };
-        if result == 0 { Ok(Shm { image }) } else { Err(result as i8) }
+        if result == 0 {
+            let auto_reattach = unsafe { sys::daoShmAutoReattachDefault() } != 0;
+            Ok(Shm { image, auto_reattach, next_check: 0.0, generation: 0 })
+        } else {
+            Err(result as i8)
+        }
+    }
+
+    /// Whether this handle follows a restart by itself (see [`Shm`]).
+    pub fn set_auto_reattach(&mut self, on: bool) {
+        self.auto_reattach = on;
+    }
+
+    /// Bumped each time the SHM was re-opened: shape, type and counter may have changed.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// True if the file at this SHM's path is no longer the one this handle
+    /// maps (the SHM was recreated). False while the file is absent.
+    pub fn is_stale(&mut self) -> bool {
+        unsafe { sys::daoShmIsStale(&mut *self.image) != 0 }
+    }
+
+    /// Re-open this SHM from its path, if it is stale (or always, with `force`).
+    /// `Ok(true)`: re-opened; `Ok(false)`: not needed, or not possible yet (file
+    /// absent or still being created; the old mapping is kept).
+    pub fn reattach(&mut self, force: bool) -> Result<bool, i8> {
+        if !force && !self.is_stale() {
+            return Ok(false);
+        }
+        match unsafe { sys::daoShmReattach(&mut *self.image) } {
+            0 => {
+                self.generation += 1;
+                Ok(true)
+            }
+            -3 => Ok(false), // DAO_NOTREADY
+            r => Err(r as i8),
+        }
+    }
+
+    fn follow(&mut self) {
+        if self.auto_reattach
+            && unsafe { sys::daoShmFollow(&mut *self.image, &mut self.next_check) } != 0
+        {
+            self.generation += 1;
+        }
     }
 
     /// Write `data` as the next frame and release the SHM's semaphores.
     pub fn set_data<T>(&mut self, data: &[T]) -> Result<(), i8> {
+        self.follow();
         let result = unsafe {
             sys::daoShmSetData(
                 &mut *self.image,
@@ -112,6 +174,7 @@ impl Shm {
     /// (as passed to [`Shm::create`]); this crate has no way to check that
     /// for a SHM opened with [`Shm::open`].
     pub fn get_data<T>(&mut self) -> Result<&[T], i8> {
+        self.follow();
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let mut idx: u32 = 0;
         let mut cnt0: u64 = 0;
@@ -128,18 +191,21 @@ impl Shm {
     /// Block until the next frame, on a semaphore of this handle's own (no other
     /// reader waits on it; taken at the first wait, kept until the handle is dropped).
     pub fn wait(&mut self) -> Result<(), i8> {
+        self.follow();
         let result = unsafe { sys::daoShmWait(&mut *self.image) };
         if result == 0 { Ok(()) } else { Err(result as i8) }
     }
 
     /// Block until semaphore `sem_nb` is posted (a new frame is available).
     pub fn wait_sem(&mut self, sem_nb: i32) -> Result<(), i8> {
+        self.follow();
         let result = unsafe { sys::daoShmWaitSem(&mut *self.image, sem_nb) };
         if result == 0 { Ok(()) } else { Err(result as i8) }
     }
 
     /// The SHM's update counter (incremented on every write).
     pub fn counter(&mut self) -> u64 {
+        self.follow();
         unsafe { sys::daoShmGetCounter(&mut *self.image) }
     }
 

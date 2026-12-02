@@ -48,7 +48,8 @@ daoLib.daoGetLogLevel.restype = ctypes.c_int
 daoLib.daoShmIsStale.restype = ctypes.c_int
 daoLib.daoShmReattach.restype = ctypes.c_int8
 _attached = weakref.WeakSet()   # every shm attached to an existing file (readers)
-_AUTO_REATTACH_DEFAULT = os.environ.get('DAO_SHM_AUTO_REATTACH', '1') not in ('0', 'false', 'no', 'off')
+daoLib.daoShmAutoReattachDefault.restype = ctypes.c_int
+_AUTO_REATTACH_DEFAULT = daoLib.daoShmAutoReattachDefault() != 0   # DAO_SHM_AUTO_REATTACH=0: off
 
 def setLogLevel(logLevel):
     """Set the log level for the DAO library.

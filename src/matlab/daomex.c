@@ -2,6 +2,32 @@
 #include "dao.h"
 #include <string.h> 
 
+/* The handle MATLAB keeps (a uint64): the IMAGE first, so it is also an IMAGE *,
+ * then the state of the automatic follow of a pipeline restart (the SHM removed
+ * and made again): a SHM opened by name re-opens it by itself in get_data,
+ * set_data and get_counter, checking at most once per second (daoShmFollow).
+ * Off: set_auto_reattach(false) or DAO_SHM_AUTO_REATTACH=0. A SHM created here
+ * (the writer) never does. get_data copies, so nothing read before points into
+ * the old mapping. */
+typedef struct {
+    IMAGE img;
+    double next_check;      /* CLOCK_MONOTONIC s of the next check */
+    int auto_reattach;
+    uint32_t generation;    /* re-opens so far */
+} DaoHandle;
+
+static void follow(IMAGE *image)
+{
+    DaoHandle *h = (DaoHandle *) image;
+    if (h && h->auto_reattach && daoShmFollow(&h->img, &h->next_check))
+        h->generation++;
+}
+
+static DaoHandle *handle_arg(const mxArray *arg)
+{
+    return (DaoHandle *)(*(uint64_t *) mxGetData(arg));
+}
+
 // Function to initialize an IMAGE structure and return a pointer to it
 void shm_init(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
 {
@@ -19,7 +45,8 @@ void shm_init(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     // daoShmOpen don't set every field, so an uninitialized struct leaves
     // them as garbage pointers instead of NULL - calloc guarantees a clean
     // slate.
-    IMAGE *newImage = (IMAGE *)calloc(1, sizeof(IMAGE));
+    DaoHandle *newHandle = (DaoHandle *)calloc(1, sizeof(DaoHandle));
+    IMAGE *newImage = newHandle ? &newHandle->img : NULL;
     // Check if the optional input argument is provided
     if (nrhs == 2 && !mxIsEmpty(prhs[1]) && mxIsNumeric(prhs[1]))
     {
@@ -111,12 +138,13 @@ void shm_init(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("MATLAB:shm_init:daoError",
                               "daoShmOpen failed.");
         }
+        newHandle->auto_reattach = daoShmAutoReattachDefault();
     }
 
     // Return a pointer to the IMAGE structure to MATLAB
     plhs[0] = mxCreateNumericMatrix(1, 1, mxUINT64_CLASS, mxREAL);
     uint64_t *ptr = (uint64_t *)mxGetData(plhs[0]);
-    *ptr = (uint64_t)newImage;
+    *ptr = (uint64_t)newHandle;
 }
 
 // Function to access and work with a selected IMAGE structure
@@ -131,6 +159,7 @@ void get_data(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     // Parse the input argument to get the pointer to the IMAGE structure
     uint64_t *ptr = (uint64_t *)mxGetData(prhs[0]);
     IMAGE *selectedImage = (IMAGE *)(*ptr);
+    follow(selectedImage);      /* a restart: re-open (at most one check a second) */
 
     // Check if a valid IMAGE is selected
     if (selectedImage == NULL)
@@ -306,6 +335,7 @@ void set_data(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     // Parse the input argument to get the pointer to the IMAGE structure
     uint64_t *ptr = (uint64_t *)mxGetData(prhs[0]);
     IMAGE *selectedImage = (IMAGE *)(*ptr);
+    follow(selectedImage);      /* a restart: re-open (at most one check a second) */
 
     // Check if a valid IMAGE is selected
     if (selectedImage == NULL)
@@ -339,6 +369,7 @@ void get_counter(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     // Parse the input argument to get the pointer to the IMAGE structure
     uint64_t *ptr = (uint64_t *)mxGetData(prhs[0]);
     IMAGE *selectedImage = (IMAGE *)(*ptr);
+    follow(selectedImage);      /* a restart: re-open (at most one check a second) */
 
     // Check if a valid IMAGE is selected
     if (selectedImage == NULL)
@@ -385,6 +416,58 @@ void close_shm(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     free(selectedImage);
 }
 
+// is_stale(h): true if the file at the SHM's path is no longer the one h maps
+void is_stale(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
+{
+    if (nrhs != 1 || nlhs != 1)
+        mexErrMsgIdAndTxt("MATLAB:is_stale:invalidNumArgs", "is_stale(handle)");
+    DaoHandle *h = handle_arg(prhs[0]);
+    if (h == NULL)
+        mexErrMsgIdAndTxt("MATLAB:is_stale:noImageSelected", "No IMAGE structure is selected.");
+    plhs[0] = mxCreateLogicalScalar(daoShmIsStale(&h->img) != 0);
+}
+
+// reattach(h, force): re-open from the path if stale (or always): true if re-opened,
+// false if not needed or not possible yet (file absent or still being created)
+void reattach(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
+{
+    if (nrhs < 1 || nrhs > 2 || nlhs != 1)
+        mexErrMsgIdAndTxt("MATLAB:reattach:invalidNumArgs", "reattach(handle[, force])");
+    DaoHandle *h = handle_arg(prhs[0]);
+    if (h == NULL)
+        mexErrMsgIdAndTxt("MATLAB:reattach:noImageSelected", "No IMAGE structure is selected.");
+    int force = nrhs == 2 && mxIsLogicalScalarTrue(prhs[1]);
+    int done = 0;
+    if (force || daoShmIsStale(&h->img))
+        done = daoShmReattach(&h->img) == DAO_SUCCESS;
+    if (done)
+        h->generation++;
+    plhs[0] = mxCreateLogicalScalar(done);
+}
+
+// set_auto_reattach(h, on)
+void set_auto_reattach(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
+{
+    (void) plhs;
+    if (nrhs != 2 || nlhs != 0)
+        mexErrMsgIdAndTxt("MATLAB:set_auto_reattach:invalidNumArgs", "set_auto_reattach(handle, on)");
+    DaoHandle *h = handle_arg(prhs[0]);
+    if (h == NULL)
+        mexErrMsgIdAndTxt("MATLAB:set_auto_reattach:noImageSelected", "No IMAGE structure is selected.");
+    h->auto_reattach = mxIsLogicalScalarTrue(prhs[1]) || (mxIsNumeric(prhs[1]) && mxGetScalar(prhs[1]) != 0);
+}
+
+// generation(h): re-opens so far (shape, type and counter may have changed)
+void generation(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
+{
+    if (nrhs != 1 || nlhs != 1)
+        mexErrMsgIdAndTxt("MATLAB:generation:invalidNumArgs", "generation(handle)");
+    DaoHandle *h = handle_arg(prhs[0]);
+    if (h == NULL)
+        mexErrMsgIdAndTxt("MATLAB:generation:noImageSelected", "No IMAGE structure is selected.");
+    plhs[0] = mxCreateDoubleScalar((double) h->generation);
+}
+
 // Entry point for the MEX-file
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
 {
@@ -417,6 +500,14 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             // Call the "close_shm" function
             close_shm(nlhs, plhs, nrhs - 1, prhs + 1);
         }
+        else if (strcmp(funcName, "is_stale") == 0)
+            is_stale(nlhs, plhs, nrhs - 1, prhs + 1);
+        else if (strcmp(funcName, "reattach") == 0)
+            reattach(nlhs, plhs, nrhs - 1, prhs + 1);
+        else if (strcmp(funcName, "set_auto_reattach") == 0)
+            set_auto_reattach(nlhs, plhs, nrhs - 1, prhs + 1);
+        else if (strcmp(funcName, "generation") == 0)
+            generation(nlhs, plhs, nrhs - 1, prhs + 1);
         else
         {
             mexErrMsgIdAndTxt("MATLAB:daomex:unknownFunction",

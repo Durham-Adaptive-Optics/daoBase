@@ -13,6 +13,14 @@
  *                      the event loop; cb(err, posted) (false: timed out)
  *   close()            close (deferred until a pending wait returns)
  *   counter, shape, atype, depth, name, closed   read-only properties
+ *   isStale(), reattach(force), setAutoReattach(on), generation
+ *
+ * A SHM opened by name follows a pipeline restart by itself (the SHM removed and
+ * made again): getData, setData, counter and wait check, at most once per second,
+ * whether the path now names a new file and re-open it (daoShmFollow), never while
+ * a wait is pending. Off: setAutoReattach(false) or DAO_SHM_AUTO_REATTACH=0. A SHM
+ * created here (the writer) never does. getData returns a copy, so nothing read
+ * before points into the old mapping.
  */
 #define NAPI_VERSION 8
 #include <node_api.h>
@@ -32,6 +40,10 @@ typedef struct {
     napi_ref cb;
     int64_t timeout_ms;
     int result;             /* daoShmWaitSemTimeout's */
+    /* following a restart (daoShmFollow) */
+    int auto_reattach;      /* opened by name, not turned off */
+    double next_check;      /* CLOCK_MONOTONIC s of the next check */
+    uint32_t generation;    /* re-opens so far */
 } Shm;
 
 #define CHECK(call)                                                            \
@@ -85,6 +97,14 @@ static void shm_close(Shm* s)
         daoShmClose(&s->img);   /* also gives the claimed semaphore back */
         s->open = 0;
     }
+}
+
+/* re-open the SHM if it was recreated (at most one check a second); never while a
+ * wait is pending: the worker thread uses the IMAGE */
+static void follow(Shm* s)
+{
+    if (s->auto_reattach && s->open && !s->waiting && daoShmFollow(&s->img, &s->next_check))
+        s->generation++;
 }
 
 static void shm_finalize(napi_env env, void* data, void* hint)
@@ -145,6 +165,7 @@ static napi_value Shm_new(napi_env env, napi_callback_info info)
             free(s);
             THROW("dao: cannot open SHM %s", name);
         }
+        s->auto_reattach = daoShmAutoReattachDefault();
     } else {
         /* create: shape (array of 1-3 sizes, same order as Python's numpy shape) */
         bool isArray = false;
@@ -198,6 +219,7 @@ static napi_value Shm_getData(napi_env env, napi_callback_info info)
     Shm* s = unwrap(env, info, &argc, NULL, 1);
     if (!s)
         return NULL;
+    follow(s);
     IMAGE_METADATA* md = s->img.md;
     napi_typedarray_type tt;
     if (!typed_type(md->atype, &tt))
@@ -229,6 +251,7 @@ static napi_value Shm_setData(napi_env env, napi_callback_info info)
     Shm* s = unwrap(env, info, &argc, argv, 1);
     if (!s)
         return NULL;
+    follow(s);
     IMAGE_METADATA* md = s->img.md;
 
     bool isTyped = false;
@@ -319,6 +342,7 @@ static napi_value Shm_wait(napi_env env, napi_callback_info info)
         THROW("dao: SHM closed");
     if (s->waiting)
         THROW("dao: a wait is already pending on this Shm (one per handle: open another)");
+    follow(s);   /* after a restart: wait on the new SHM's semaphore, not the removed one's */
 
     napi_valuetype t;
     double ms = 0;
@@ -362,8 +386,81 @@ static napi_value Shm_counter(napi_env env, napi_callback_info info)
     Shm* s = unwrap(env, info, &argc, NULL, 1);
     if (!s)
         return NULL;
+    follow(s);
     napi_value v;
     CHECK(napi_create_bigint_uint64(env, daoShmGetCounter(&s->img), &v));
+    return v;
+}
+
+/* the file at the SHM's path is no longer the one this handle maps (recreated) */
+static napi_value Shm_isStale(napi_env env, napi_callback_info info)
+{
+    size_t argc = 0;
+    Shm* s = unwrap(env, info, &argc, NULL, 1);
+    if (!s)
+        return NULL;
+    napi_value v;
+    CHECK(napi_get_boolean(env, daoShmIsStale(&s->img) != 0, &v));
+    return v;
+}
+
+/* reattach([force]): re-open from the path if stale (or always); true if re-opened,
+ * false if not needed or not possible yet (file absent or still being created) */
+static napi_value Shm_reattach(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1];
+    Shm* s = unwrap(env, info, &argc, argv, 1);
+    if (!s)
+        return NULL;
+    if (s->waiting)
+        THROW("dao: reattach while a wait is pending");
+    bool force = false;
+    if (argc >= 1)
+        napi_get_value_bool(env, argv[0], &force);
+    int done = 0;
+    if (force || daoShmIsStale(&s->img))
+        done = daoShmReattach(&s->img) == DAO_SUCCESS;
+    if (done)
+        s->generation++;
+    napi_value v;
+    CHECK(napi_get_boolean(env, done, &v));
+    return v;
+}
+
+static napi_value Shm_setAutoReattach(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1];
+    Shm* s = unwrap(env, info, &argc, argv, 0);
+    if (!s)
+        return NULL;
+    bool on = false;
+    if (argc < 1 || napi_get_value_bool(env, argv[0], &on) != napi_ok)
+        THROW("dao: setAutoReattach(boolean)");
+    s->auto_reattach = on;
+    return NULL;
+}
+
+static napi_value Shm_autoReattach(napi_env env, napi_callback_info info)
+{
+    size_t argc = 0;
+    Shm* s = unwrap(env, info, &argc, NULL, 0);
+    if (!s)
+        return NULL;
+    napi_value v;
+    CHECK(napi_get_boolean(env, s->auto_reattach != 0, &v));
+    return v;
+}
+
+static napi_value Shm_generation(napi_env env, napi_callback_info info)
+{
+    size_t argc = 0;
+    Shm* s = unwrap(env, info, &argc, NULL, 0);
+    if (!s)
+        return NULL;
+    napi_value v;
+    CHECK(napi_create_uint32(env, s->generation, &v));
     return v;
 }
 
@@ -439,6 +536,11 @@ static napi_value Init(napi_env env, napi_value exports)
         {"depth",   NULL, NULL, Shm_depth,   NULL, NULL, napi_default, NULL},
         {"name",    NULL, NULL, Shm_name,    NULL, NULL, napi_default, NULL},
         {"closed",  NULL, NULL, Shm_closed,  NULL, NULL, napi_default, NULL},
+        {"isStale", NULL, Shm_isStale, NULL, NULL, NULL, napi_default, NULL},
+        {"reattach", NULL, Shm_reattach, NULL, NULL, NULL, napi_default, NULL},
+        {"setAutoReattach", NULL, Shm_setAutoReattach, NULL, NULL, NULL, napi_default, NULL},
+        {"autoReattach", NULL, NULL, Shm_autoReattach, NULL, NULL, napi_default, NULL},
+        {"generation", NULL, NULL, Shm_generation, NULL, NULL, napi_default, NULL},
     };
     napi_value cls;
     CHECK(napi_define_class(env, "Shm", NAPI_AUTO_LENGTH, Shm_new, NULL,

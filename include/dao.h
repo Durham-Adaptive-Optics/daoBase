@@ -547,6 +547,9 @@ extern "C" {
     // follow a SHM recreated by a restart (readers, e.g. GUIs; never called by dao itself)
     DLL_EXPORT int daoShmIsStale(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmReattach(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmReattachKeep(IMAGE* image, IMAGE* old);
+    DLL_EXPORT int daoShmAutoReattachDefault(void);
+    DLL_EXPORT int daoShmFollow(IMAGE* image, double* next_check);
 
     // write
     DLL_EXPORT int_fast8_t daoShmSetData(IMAGE* image, void* im, uint32_t nbVal);

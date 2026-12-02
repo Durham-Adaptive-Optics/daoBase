@@ -96,6 +96,36 @@ classdef daoShm < handle
             counter = daomex('get_counter', obj.ImagePtr);
         end
 
+        % Following a pipeline restart (the SHM removed and made again): a SHM
+        % opened by name does it by itself in get_data, set_data and
+        % get_counter, checking at most once per second. Off: set_auto_reattach(false)
+        % or DAO_SHM_AUTO_REATTACH=0. A SHM created here (the writer) never does.
+
+        function stale = is_stale(obj)
+            % IS_STALE true if the file at the SHM's path is no longer the one
+            %   this object maps (the SHM was recreated).
+            stale = daomex('is_stale', obj.ImagePtr);
+        end
+
+        function done = reattach(obj, force)
+            % REATTACH re-open from the path if stale (or always, with force):
+            %   true if re-opened, false if not needed or not possible yet.
+            if nargin < 2
+                force = false;
+            end
+            done = daomex('reattach', obj.ImagePtr, logical(force));
+        end
+
+        function set_auto_reattach(obj, on)
+            % SET_AUTO_REATTACH turn the automatic follow of a restart on or off.
+            daomex('set_auto_reattach', obj.ImagePtr, logical(on));
+        end
+
+        function g = generation(obj)
+            % GENERATION re-opens so far (shape, type and counter may have changed).
+            g = daomex('generation', obj.ImagePtr);
+        end
+
         function close(obj)
             % CLOSE Release the IMAGE structure (semaphores, mapped
             %   metadata, and the struct itself). Called when the last
