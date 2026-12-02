@@ -5,13 +5,22 @@
 gives MATLAB the same create / open / read / write / close interface as
 the Python, Julia and Rust bindings in this repo.
 
-Unlike the Python/Julia bindings, this one isn't built by `waf
-install` - you compile `daomex.c` yourself, once, with MATLAB's `mex`.
-
 ## Setup
 
-Build the MEX file (from this directory), pointing it at daoBase's headers
-and `libdao`:
+`waf configure` looks for MATLAB (`matlab`, and the `mex` next to it) and
+Octave (`mkoctfile`); `waf build` then compiles `daomex.c` with each one found
+(`daomex.mexa64` for MATLAB, `daomex.mex` for Octave) and `waf install` puts
+them, with `daoShm.m`, in `$DAOROOT/matlab`. The MEX files carry an rpath to
+`$DAOROOT/lib`, so no `LD_LIBRARY_PATH` is needed:
+
+```matlab
+addpath(fullfile(getenv('DAOROOT'), 'matlab'))
+```
+
+`waf configure --without-matlab` skips it.
+
+To build the MEX file by hand instead (from this directory), point it at
+daoBase's headers and `libdao`:
 
 ```matlab
 mex daomex.c -I$DAOROOT/include -L$DAOROOT/lib -ldao
