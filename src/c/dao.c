@@ -3467,24 +3467,26 @@ int_fast8_t daoShmReattach(IMAGE *image)
 
 /**
  * @brief Whether a SHM attached by path follows a restart by itself, in the
- * bindings (Python, Rust, Julia, MATLAB, Node.js): yes unless the environment
- * sets DAO_SHM_AUTO_REATTACH to 0, false, no or off.
+ * bindings (Python, Rust, Julia, MATLAB, Node.js), unless the program says
+ * otherwise for a handle: no, unless the environment sets
+ * DAO_SHM_AUTO_REATTACH to 1, true, yes or on. Off by default, so existing
+ * programs behave as before; a program that wants it (a GUI) turns it on.
  */
 int daoShmAutoReattachDefault(void)
 {
-    static const char *off[] = {"0", "false", "no", "off"};
+    static const char *on[] = {"1", "true", "yes", "on"};
     const char *v = getenv("DAO_SHM_AUTO_REATTACH");
     char low[8];
     size_t i;
     if (!v)
-        return 1;
+        return 0;
     for (i = 0; i + 1 < sizeof low && v[i]; i++)
         low[i] = (char) tolower((unsigned char) v[i]);
     low[i] = '\0';
-    for (i = 0; i < sizeof off / sizeof off[0]; i++)
-        if (strcmp(low, off[i]) == 0)
-            return 0;
-    return 1;
+    for (i = 0; i < sizeof on / sizeof on[0]; i++)
+        if (strcmp(low, on[i]) == 0)
+            return 1;
+    return 0;
 }
 
 /**

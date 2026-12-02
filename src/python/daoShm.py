@@ -47,11 +47,14 @@ daoLib.daoGetLogLevel.restype = ctypes.c_int
 # Only readers that ask for it are affected: see shm.reattach() and reattach_all().
 daoLib.daoShmIsStale.restype = ctypes.c_int
 daoLib.daoShmReattach.restype = ctypes.c_int8
-daoLib.daoShmReattachKeep.restype = ctypes.c_int8
-_RETIRE_S = 5.0                 # a replaced handle is closed this long after a re-open
 _attached = weakref.WeakSet()   # every shm attached to an existing file (readers)
 daoLib.daoShmAutoReattachDefault.restype = ctypes.c_int
-_AUTO_REATTACH_DEFAULT = daoLib.daoShmAutoReattachDefault() != 0   # DAO_SHM_AUTO_REATTACH=0: off
+# off unless DAO_SHM_AUTO_REATTACH=1, or set_auto_reattach_default(True) in this process.
+# The variable is for this process only: read, then removed from its environment, so
+# the processes it starts (a pipeline, real-time code, tmux) never get it. A launcher
+# sets it on the GUIs it starts; nothing they start in turn is affected.
+_AUTO_REATTACH_DEFAULT = daoLib.daoShmAutoReattachDefault() != 0
+os.environ.pop('DAO_SHM_AUTO_REATTACH', None)
 
 def setLogLevel(logLevel):
     """Set the log level for the DAO library.
@@ -401,12 +404,12 @@ class shm:
         #      follows a SHM recreated by a pipeline restart: get_data, set_data,
         #      get_meta_data/get_counter, get_history, get_data_next check at most
         #      once per second (~40 ns per call otherwise, see reattach()).
-        #      None (default): on, unless DAO_SHM_AUTO_REATTACH=0. A SHM created
+        #      None (default): off, unless set_auto_reattach_default(True) was
+        #      called in this process or DAO_SHM_AUTO_REATTACH=1. A SHM created
         #      here (data given), i.e. the writer that makes it, never does.
         if auto_reattach is None:
             auto_reattach = _AUTO_REATTACH_DEFAULT
         self.generation = 0             # bumped by each reattach(): drop caches made from the old SHM
-        self._retired = []              # [(close time, IMAGE)]: handles replaced by reattach()
         self._auto_reattach = bool(auto_reattach) and data is None
         self._next_stale_check = 0.0
         # gpu: CUDA device index to create a GPU SHM (payload on the GPU, see
@@ -706,80 +709,57 @@ class shm:
         return daoLib.daoShmIsStale(ctypes.byref(self.image)) != 0
 
     def reattach(self, force=False):
-        ''' Re-open this SHM from its path: references to this object stay valid.
-        Only if it is stale, unless force. Returns True if it was re-opened
-        (self.generation is then bumped: the shape, type, counters may have
-        changed), False if not needed or not possible yet (file absent or still
-        being created: call again later; the old mapping is kept).
+        ''' Re-open this SHM from its path, in place: references to this object
+        stay valid. Only if it is stale, unless force. Returns True if it was
+        re-opened (self.generation is then bumped: the shape, type, counters may
+        have changed), False if not needed or not possible yet (file absent or
+        still being created: call again later; the old mapping is kept).
         Never closes, removes or resets anything the writer or other readers use.
-        Thread-safe: the new SHM is opened in a new handle, put in place in one
-        assignment; every read or write takes the handle once and uses it to the
-        end, so one in progress in another thread finishes on the old handle,
-        which is closed only _RETIRE_S later. '''
+        Not thread-safe: no other thread may be reading this object meanwhile.
+        The old handle is closed: raw pointers into it taken earlier (zero-copy
+        views, GPU registrations) become invalid, so code that keeps them must
+        not turn this on (it is off by default). '''
         if not force and not self.is_stale():
             return False
-        old = self.image
-        new = IMAGE()
-        ctypes.memmove(ctypes.byref(new), ctypes.byref(old), ctypes.sizeof(IMAGE))   # its name
-        copy = IMAGE()                  # receives the previous contents of new: a copy of old, not closed
-        if daoLib.daoShmReattachKeep(ctypes.byref(new), ctypes.byref(copy)) != self.DAO_SUCCESS:
+        if daoLib.daoShmReattach(ctypes.byref(self.image)) != self.DAO_SUCCESS:
             return False
-        self._retired.append((time.monotonic() + _RETIRE_S, old))
-        self._cache_expected_type(new)
-        self.image = new
+        self._cache_expected_type()
         self.last_received_counter = 0
         self.generation += 1
         return True
-
-    def _close_retired(self, everything=False):
-        ''' Close the handles reattach() replaced, once nothing can still use them. '''
-        now = time.monotonic()
-        keep = []
-        for when, img in self._retired:
-            if everything or now >= when:
-                if img.md:
-                    self.daoShmClose(ctypes.byref(img))
-            else:
-                keep.append((when, img))
-        self._retired = keep
 
     def _maybe_reattach(self):
         now = time.monotonic()
         if now >= self._next_stale_check:
             self._next_stale_check = now + 1.0
-            if self._retired:
-                self._close_retired()
             self.reattach()
 
-    def _frame_shape(self, img=None):
+    def _frame_shape(self):
         ''' The numpy shape of one frame: the first naxis sizes of the SHM,
         (n,) for a 1-D SHM, (rows, cols) for 2-D, (n0, n1, n2) for 3-D. '''
-        md = (img or self.image).md.contents
+        md = self.image.md.contents
         return tuple(int(md.size[i]) for i in range(md.naxis))
 
-    def _cache_expected_type(self, img=None):
+    def _cache_expected_type(self):
         ''' --------------------------------------------------------------
         Cache the SHM element dtype (as np.dtype.num) and element count so
-        set_data() can validate incoming arrays cheaply, with the handle they
-        were read from (one tuple, replaced in one assignment). Silently
-        disables the check if the metadata cannot be read.
+        set_data() can validate incoming arrays cheaply. Silently disables
+        the check if the metadata cannot be read.
         '''
-        img = img or self.image
-        dtype_num = nelement = None
+        self._expected_dtype_num = None
+        self._expected_nelement = None
         try:
-            md = img.md.contents
+            md = self.image.md.contents
             npType = daoType2NpType(md.atype)
             if npType is not None:
-                dtype_num = np.dtype(npType).num
+                self._expected_dtype_num = np.dtype(npType).num
             naxis = md.naxis
             nelement = 1
             for i in range(naxis):
                 nelement *= md.size[i]
-            nelement = int(nelement)
+            self._expected_nelement = int(nelement)
         except (ValueError, AttributeError):
             pass
-        self._expected = (img, dtype_num, nelement)
-        self._expected_dtype_num, self._expected_nelement = dtype_num, nelement
 
     def set_data(self, data):
         ''' --------------------------------------------------------------
@@ -796,21 +776,16 @@ class shm:
         # (too many elements). Costs ~50 ns; the SHM type/geometry is immutable.
         if self._auto_reattach:
             self._maybe_reattach()      # after a restart: write into the new SHM, not the removed one
-        img = self.image                # one handle to the end (see reattach)
-        exp_img, exp_dtype_num, exp_nelement = self._expected
-        if exp_img is not img:          # replaced meanwhile by another thread
-            self._cache_expected_type(img)
-            exp_img, exp_dtype_num, exp_nelement = self._expected
-        if exp_dtype_num is not None \
-                and data.dtype.num != exp_dtype_num:
+        if self._expected_dtype_num is not None \
+                and data.dtype.num != self._expected_dtype_num:
             raise TypeError(
                 "set_data: array dtype %s does not match SHM type (dao atype %d)"
-                % (data.dtype, img.md.contents.atype))
-        if exp_nelement is not None \
-                and data.size != exp_nelement:
+                % (data.dtype, self.image.md.contents.atype))
+        if self._expected_nelement is not None \
+                and data.size != self._expected_nelement:
             raise ValueError(
                 "set_data: array has %d elements but SHM expects %d"
-                % (data.size, exp_nelement))
+                % (data.size, self._expected_nelement))
 
         # Call the daoShmImage2Shm function to feel the SHM
         if data.flags['C_CONTIGUOUS']:
@@ -819,7 +794,7 @@ class shm:
             cData = np.ascontiguousarray(data).ctypes.data_as(ctypes.c_void_p)
 
         nbVal = ctypes.c_uint32(data.size)
-        result = self.daoShmSetData(ctypes.byref(img), cData, nbVal)
+        result = self.daoShmSetData(ctypes.byref(self.image), cData, nbVal)
 
     def get_data_next(self, wait=False, reform=True, x=None, y=None):
         ''' --------------------------------------------------------------
@@ -835,10 +810,9 @@ class shm:
         -------------------------------------------------------------- '''
         if self._auto_reattach:
             self._maybe_reattach()
-        img = self.image                # one handle to the end (see reattach)
 
         if wait == True:
-            result = self.daoShmWaitData(ctypes.byref(img))
+            result = self.daoShmWaitData(ctypes.byref(self.image))
             if result != 0:
                 log.error("Error waiting for counter")
                 return None
@@ -847,15 +821,15 @@ class shm:
         temp32 = ctypes.c_uint32()
         temp64 = ctypes.c_uint64()
         
-        result = self.daoShmGetDataNext(ctypes.byref(img), ctypes.byref(arrayPtr),\
+        result = self.daoShmGetDataNext(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
                                            ctypes.byref(temp32),  ctypes.byref(temp64))
         
         data = None
         
         if result == self.DAO_SUCCESS or result == self.DAO_OVERWRITE:
             arrayPtr = ctypes.cast(arrayPtr,\
-                                ctypes.POINTER(daoType2CtypesType(img.md.contents.atype)))
-            data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape(img))
+                                ctypes.POINTER(daoType2CtypesType(self.image.md.contents.atype)))
+            data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
 
             # Apply the requested ROI to the zero-copy view *before* the
             # complex-reconstruction/cast below, so only the sub-region ends
@@ -874,7 +848,7 @@ class shm:
                 data = data['real'] + 1j * data['imag']
 
             # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
-            data = data.astype(daoType2NpType(img.md.contents.atype))
+            data = data.astype(daoType2NpType(self.image.md.contents.atype))
 
         return (result, data)
     
@@ -1023,10 +997,9 @@ class shm:
                     continue
         return users
 
-    def _wait_sem(self, semNb, timeout, img=None):
+    def _wait_sem(self, semNb, timeout):
         ''' Waits for the next post of semaphore semNb (None: this object's own).
         Returns False on timeout. '''
-        img = img or img
         if semNb is None:
             semNb = -1                               # DAO_SEM_AUTO
         try:
@@ -1036,10 +1009,10 @@ class shm:
                 # KeyboardInterrupt. We loop here in Python so Ctrl+C works correctly.
                 result = self.DAO_TIMEOUT
                 while result == self.DAO_TIMEOUT:
-                    result = self.daoShmWaitSem(ctypes.byref(img), semNb)
+                    result = self.daoShmWaitSem(ctypes.byref(self.image), semNb)
             else:
                 ts = make_timespec_from_now(timeout)
-                result = self.daoShmWaitSemTimeout(ctypes.byref(img), semNb, ctypes.byref(ts))
+                result = self.daoShmWaitSemTimeout(ctypes.byref(self.image), semNb, ctypes.byref(ts))
                 if result == self.DAO_TIMEOUT:
                     log.error("Timeout waiting for semaphore")
                     return False
@@ -1047,11 +1020,11 @@ class shm:
             # interrupted (Ctrl+C...): give the semaphore back now. The traceback keeps
             # this object alive (IPython keeps the last one), so it would otherwise stay
             # taken; a next wait takes one again.
-            self.daoShmReleaseSem(ctypes.byref(img))
+            self.daoShmReleaseSem(ctypes.byref(self.image))
             raise
         if result != self.DAO_SUCCESS:
             raise RuntimeError("daoShm.shm: cannot wait on a semaphore of %s (see the error above)"
-                               % (img.md.contents.name.decode(errors='replace'),))
+                               % (self.image.md.contents.name.decode(errors='replace'),))
         return True
 
     def get_data(self, check=False, reform=True, semNb=None, timeout=0, spin=False, x=None, y=None):
@@ -1072,25 +1045,24 @@ class shm:
         -------------------------------------------------------------- '''
         if self._auto_reattach:
             self._maybe_reattach()
-        img = self.image                # one handle to the end (see reattach)
         if check == True:
             if spin == True:
-                result = self.daoShmWaitCounter(ctypes.byref(img))
-            elif not self._wait_sem(semNb, timeout, img):
+                result = self.daoShmWaitCounter(ctypes.byref(self.image))
+            elif not self._wait_sem(semNb, timeout):
                 return None
 
         arrayPtr = ctypes.c_void_p(None)
         seg_idx = ctypes.c_uint32(0)
         seg_cnt0 = ctypes.c_uint64(0)
         
-        result = self.daoShmGetData(ctypes.byref(img), ctypes.byref(arrayPtr),\
+        result = self.daoShmGetData(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
                                            ctypes.byref(seg_idx), ctypes.byref(seg_cnt0))
         
         # Cast our void pointer to the desired type
         arrayPtr = ctypes.cast(arrayPtr.value,\
-                               ctypes.POINTER(daoType2CtypesType(img.md.contents.atype)))
+                               ctypes.POINTER(daoType2CtypesType(self.image.md.contents.atype)))
 
-        data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape(img))
+        data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
 
         # Apply the requested ROI to the zero-copy view *before* the
         # complex-reconstruction/cast below, so only the sub-region ends up
@@ -1109,7 +1081,7 @@ class shm:
             data = data['real'] + 1j * data['imag']
 
         # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
-        data = data.astype(daoType2NpType(img.md.contents.atype))
+        data = data.astype(daoType2NpType(self.image.md.contents.atype))
 
         return data
 
@@ -1136,10 +1108,9 @@ class shm:
         -------------------------------------------------------------- '''
         if self._auto_reattach:
             self._maybe_reattach()
-        img = self.image                # one handle to the end (see reattach)
 
         # First, check the requested number of items is valid
-        fifo_size = img.md[0].fifo_size
+        fifo_size = self.image.md[0].fifo_size
 
         if (num_items < 1):
             log.error("Cannot read less than 1 item")
@@ -1151,9 +1122,9 @@ class shm:
         def _wait_one():
             """Wait for a single new semaphore post. Returns False on timeout."""
             if spin:
-                self.daoShmWaitCounter(ctypes.byref(img))
+                self.daoShmWaitCounter(ctypes.byref(self.image))
                 return True
-            return self._wait_sem(semNb, timeout, img)
+            return self._wait_sem(semNb, timeout)
 
         if buffer:
             # Accumulate num_items new writes before reading
@@ -1166,7 +1137,7 @@ class shm:
                 return None
 
         # Now determine the size of array to reserve
-        frame_shape = self._frame_shape(img)
+        frame_shape = self._frame_shape()
 
         # Compute the cropped per-frame shape (if x/y were requested) so the
         # preallocated history buffer, and thus every per-frame copy below,
@@ -1181,19 +1152,19 @@ class shm:
 
         result_shape = (num_items,) + cropped_frame_shape
 
-        history_data = np.empty(result_shape, dtype=daoType2NpType(img.md.contents.atype))
+        history_data = np.empty(result_shape, dtype=daoType2NpType(self.image.md.contents.atype))
 
         # Determine the index to read backwards from
-        idx_base = img.md[0].fifo_last_written - num_items + 1
+        idx_base = self.image.md[0].fifo_last_written - num_items + 1
 
-        element_ctype = daoType2CtypesType(img.md.contents.atype)
+        element_ctype = daoType2CtypesType(self.image.md.contents.atype)
 
         for idx_offset in range(num_items):
             # Calculate index
             current_idx = (idx_base + idx_offset) % fifo_size
 
             arrayPtr = ctypes.c_void_p(None)
-            self.daoShmGetDataAt(ctypes.byref(img), ctypes.byref(arrayPtr), ctypes.c_uint32(current_idx))
+            self.daoShmGetDataAt(ctypes.byref(self.image), ctypes.byref(arrayPtr), ctypes.c_uint32(current_idx))
             arrayPtr = ctypes.cast(arrayPtr.value, ctypes.POINTER(element_ctype))
 
             current_data = np.ctypeslib.as_array(arrayPtr, shape=frame_shape)
@@ -1213,7 +1184,7 @@ class shm:
             history_data[idx_offset] = current_data 
 
         # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
-        history_data = history_data.astype(daoType2NpType(img.md.contents.atype))
+        history_data = history_data.astype(daoType2NpType(self.image.md.contents.atype))
 
         return history_data
 
@@ -1231,24 +1202,23 @@ class shm:
 
         if self._auto_reattach:
             self._maybe_reattach()
-        img = self.image                # one handle to the end (see reattach)
         if (index == None):
             # get latest metadata from FIFO
             seg_ptr = ctypes.c_void_p(None)
             seg_idx = ctypes.c_uint32(0)
             seg_cnt0 = ctypes.c_uint64(0)
 
-            self.daoShmGetData(ctypes.byref(img),\
+            self.daoShmGetData(ctypes.byref(self.image),\
                                         ctypes.byref(seg_ptr),\
                                         ctypes.byref(seg_idx),
                                         ctypes.byref(seg_cnt0))
         else:
             # get requested metadata from FIFO
-            fifo_size = img.md.contents.fifo_size
+            fifo_size = self.image.md.contents.fifo_size
             adjusted_index = index % fifo_size
             seg_idx = ctypes.c_uint32(adjusted_index)
 
-        md = img.md[seg_idx.value]
+        md = self.image.md[seg_idx.value]
         self.mtdata=struct2Dict(md)
 
         #decode time
@@ -1267,8 +1237,8 @@ class shm:
         self.mtdata['atime'] = mdts
 
         # Graft current FIFO values into this metadata from image->md[0]
-        self.mtdata['fifo_last_written'] = img.md.contents.fifo_last_written
-        self.mtdata['fifo_size'] = img.md.contents.fifo_size
+        self.mtdata['fifo_last_written'] = self.image.md.contents.fifo_last_written
+        self.mtdata['fifo_size'] = self.image.md.contents.fifo_size
 
         return self.mtdata
 
@@ -1356,8 +1326,6 @@ class shm:
         Close the SHM file.
 
         -------------------------------------------------------------- '''
-        if getattr(self, '_retired', None):
-            self._close_retired(everything=True)
         if not self.image.md:           # not open, or already closed
             return
         result = self.daoShmClose(ctypes.byref(self.image))
@@ -1375,6 +1343,16 @@ class shm:
         except:
             # Suppress errors during garbage collection
             pass
+
+
+def set_auto_reattach_default(on=True):
+    ''' Make the SHMs this process attaches to from now on (dao.shm(path)) follow
+    a pipeline restart by themselves (see shm.reattach), or not. For a GUI: call
+    it once at start-up. This process only: unlike DAO_SHM_AUTO_REATTACH=1, the
+    processes it starts (a pipeline, real-time code) are not affected. Off by
+    default. A SHM opened earlier keeps its setting. '''
+    global _AUTO_REATTACH_DEFAULT
+    _AUTO_REATTACH_DEFAULT = bool(on)
 
 
 def reattach_all():

@@ -4,9 +4,9 @@
 
 /* The handle MATLAB keeps (a uint64): the IMAGE first, so it is also an IMAGE *,
  * then the state of the automatic follow of a pipeline restart (the SHM removed
- * and made again): a SHM opened by name re-opens it by itself in get_data,
+ * and made again): a SHM opened by name can re-open it by itself in get_data,
  * set_data and get_counter, checking at most once per second (daoShmFollow).
- * Off: set_auto_reattach(false) or DAO_SHM_AUTO_REATTACH=0. A SHM created here
+ * Off by default; on: set_auto_reattach(true) or DAO_SHM_AUTO_REATTACH=1. A SHM created here
  * (the writer) never does. get_data copies, so nothing read before points into
  * the old mapping. */
 typedef struct {

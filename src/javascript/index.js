@@ -88,8 +88,9 @@ class Shm {
 
     /**
      * Following a pipeline restart (the SHM removed and made again): a SHM opened
-     * with open() does it by itself in getData, setData, counter and wait, checking
-     * at most once per second (off: autoReattach = false, or DAO_SHM_AUTO_REATTACH=0).
+     * with open() can do it by itself in getData, setData, counter and wait, checking
+     * at most once per second. Off by default; on: autoReattach = true,
+     * open(name, { autoReattach: true }) or DAO_SHM_AUTO_REATTACH=1.
      * A SHM made with create() (the writer) never does.
      */
     get autoReattach() { return this._h.autoReattach; }
@@ -104,8 +105,8 @@ class Shm {
 
 /**
  * Opens an existing SHM.
- * @param opts   { autoReattach: follow a pipeline restart (default: true, unless
- *               DAO_SHM_AUTO_REATTACH=0) }
+ * @param opts   { autoReattach: follow a pipeline restart (default: false, unless
+ *               DAO_SHM_AUTO_REATTACH=1) }
  */
 function open(name, opts = {}) {
     const shm = new Shm(new native.Shm(name));

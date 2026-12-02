@@ -1,6 +1,6 @@
-# Tests of the automatic follow of a SHM recreated by a pipeline restart, Julia
-# binding (src/julia/dao.jl): get_data, set_data and get_counter re-open a SHM
-# whose file was removed and made again; get_data's zero-copy views read before
+# Tests of the follow of a SHM recreated by a pipeline restart, Julia binding
+# (src/julia/dao.jl): off by default; turned on, get_data, set_data and get_counter
+# re-open a SHM whose file was removed and made again; get_data's zero-copy views read before
 # stay valid (the old mapping is kept until release_retired). The writer runs in
 # another process (Python, daoShm.py), as a pipeline does.
 #
@@ -36,7 +36,9 @@ quiet(f) = redirect_stdout(f, devnull)          # dao.shm prints what it does
 
 try
     wipe(); writer("d.shm('$P', np.full((4,4), 1, np.float32))")
-    r = quiet(() -> dao.shm(P))
+    d0 = quiet(() -> dao.shm(P))
+    check("default: off", !dao._follow[d0].auto)
+    r = quiet(() -> dao.connect_shm(P; auto_reattach=true))
     check("initial data", dao.get_data(r)[1, 1] == 1f0)
     check("not stale", !dao.is_stale(r))
     old_view = dao.get_data(r)
@@ -47,6 +49,8 @@ try
 
     writer("d.shm('$P', np.full((2,3), 7, np.float32))")
     check("recreated: stale", dao.is_stale(r))
+    dao._follow[d0].next_check = 0.0
+    check("default: stays on the old SHM", dao.get_data(d0)[1, 1] == 1f0 && dao.generation(d0) == 0)
     dao._follow[r].next_check = 0.0             # instead of waiting up to 1 s
     check("auto: get_data follows", dao.get_data(r)[1, 1] == 7f0 && dao.generation(r) == 1)
     check("auto: new shape", sort(collect(dao.get_size(r)[1:2])) == [2, 3])
@@ -70,12 +74,12 @@ try
     check("opted out: still the old one", dao.get_data(r)[1, 1] == 3f0)
     check("explicit reattach", dao.reattach(r) && dao.get_data(r)[1, 1] == 9f0 && dao.generation(r) == 4)
 
-    # the writer (created here) is not followed; per-process opt-out
+    # the writer (created here) is not followed; DAO_SHM_AUTO_REATTACH=1 turns it on for a process
     w = quiet(() -> dao.shm(P2, fill(0f0, 2, 2)))
     check("created SHM: not followed", !haskey(dao._follow, w))
     out = read(addenv(`julia -e "include(\"$(joinpath(ROOT, "src", "julia", "dao.jl"))\"); print(dao.daoShmAutoReattachDefault())"`,
-                      "DAO_SHM_AUTO_REATTACH" => "0"), String)
-    check("DAO_SHM_AUTO_REATTACH=0: off", endswith(strip(out), "0"))
+                      "DAO_SHM_AUTO_REATTACH" => "1"), String)
+    check("DAO_SHM_AUTO_REATTACH=1: on", endswith(strip(out), "1"))
 
     dao.release_retired()
     check("release_retired", isempty(dao._retired))

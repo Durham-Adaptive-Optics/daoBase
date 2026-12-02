@@ -59,11 +59,11 @@ impl DaoType for f64 { const ATYPE: DataType = DataType::Double; }
 /// an existing one with [`Shm::open`]. The SHM is detached (not deleted;
 /// see daoShmClose) when this is dropped.
 ///
-/// A SHM attached with [`Shm::open`] follows a pipeline restart by itself (the
+/// A SHM attached with [`Shm::open`] can follow a pipeline restart by itself (the
 /// SHM removed and made again): `get_data`, `set_data`, `counter`, `wait` and
-/// `wait_sem` check, at most once per second, whether the path now names a new
-/// file and re-open it (`daoShmFollow`). Turn it off with
-/// [`Shm::set_auto_reattach`] or `DAO_SHM_AUTO_REATTACH=0`. A SHM made with
+/// `wait_sem` then check, at most once per second, whether the path now names a
+/// new file and re-open it (`daoShmFollow`). Off by default; turn it on with
+/// [`Shm::set_auto_reattach`] or `DAO_SHM_AUTO_REATTACH=1`. A SHM made with
 /// [`Shm::create`] (the writer) never does. The borrow checker guarantees no
 /// slice from `get_data` is alive when the old mapping is released.
 pub struct Shm {

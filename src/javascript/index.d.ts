@@ -25,7 +25,7 @@ export class Shm {
     next(timeoutMs?: number): Promise<Frame | null>;
     frames(timeoutMs?: number): AsyncGenerator<Frame>;
     close(): void;
-    /** Follows a pipeline restart (default for open(), never for create()). */
+    /** Follows a pipeline restart (off by default; never for create()). */
     autoReattach: boolean;
     /** Re-opens so far. */
     readonly generation: number;

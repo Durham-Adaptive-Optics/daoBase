@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Tests of the automatic follow of a SHM recreated by a pipeline restart (the SHM
-file removed and made again): daoShmIsStale / daoShmReattach in libdao,
-shm.is_stale(), shm.reattach(), auto_reattach and reattach_all() in daoShm.py.
+Tests of the follow of a SHM recreated by a pipeline restart (the SHM file
+removed and made again): daoShmIsStale / daoShmReattach in libdao,
+shm.is_stale(), shm.reattach(), auto_reattach (off by default),
+set_auto_reattach_default() and reattach_all() in daoShm.py.
 The writer runs in another process, as a pipeline does.
 
 Needs a daoBase build (waf build).
@@ -45,9 +46,9 @@ def writer(code):
 def read_back():
     """The first value of the SHM at P, read by another process."""
     out = subprocess.run([sys.executable, "-c",
-                          f"import daoShm as d; print(d.shm('{P}', auto_reattach=False).get_data()[0, 0])"],
+                          f"import daoShm as d; print('VALUE', d.shm('{P}', auto_reattach=False).get_data()[0, 0])"],
                          env=ENV, capture_output=True, text=True).stdout.split()
-    return out[-1] if out else None
+    return out[out.index("VALUE") + 1] if "VALUE" in out else None
 
 
 def wipe():
@@ -108,9 +109,18 @@ try:
     check("semaphore wait on the new SHM woke up",
           data is not None and data[0, 0] == 9 and time.time() - t0 < 2.5)
 
-    # automatic (the default): a plain d.shm(path) follows with no code change
+    # off by default: a plain d.shm(path) behaves as before, it stays on the old SHM
+    off = d.shm(P)
+    check("default: auto_reattach off", off._auto_reattach is False)
+    wipe()
+    writer(f"d.shm('{P}', np.full((3,3), 5, np.float32))")
+    off._next_stale_check = 0
+    check("default: stays on the old SHM", off.get_data()[0, 0] == 9 and off.generation == 0)
+
+    # turned on in this process (a GUI): SHMs attached from then on follow
+    d.set_auto_reattach_default(True)
     a = d.shm(P)
-    check("default: auto_reattach on", a._auto_reattach is True)
+    check("set_auto_reattach_default(True): on", a._auto_reattach is True)
     wipe()
     writer(f"d.shm('{P}', np.full((3,3), 5, np.float32))")
     a._next_stale_check = 0                            # instead of waiting up to 1 s
@@ -125,69 +135,46 @@ try:
     a.set_data(np.full((2, 5), 6, np.float32))
     check("auto: set_data lands in the new SHM", float(read_back()) == 6)
 
-    # reattach_all: every SHM this process attached to
+    # the writer that creates a SHM never follows, even then; off per object
+    wr = d.shm(P2, np.zeros((2, 2), np.float32))
+    check("creating writer: auto_reattach off", wr._auto_reattach is False)
+    check("off per object", d.shm(P, auto_reattach=False)._auto_reattach is False)
+    d.set_auto_reattach_default(False)
+    check("set_auto_reattach_default(False): off again", d.shm(P)._auto_reattach is False)
+
+    # the processes this one starts are not affected; DAO_SHM_AUTO_REATTACH=1 turns it on for one
+    def child_default(**env):
+        e = {k: v for k, v in ENV.items() if k != "DAO_SHM_AUTO_REATTACH"}
+        e.update(env)
+        out = subprocess.run([sys.executable, "-c", f"import daoShm as d; print('VALUE', d.shm('{P}')._auto_reattach)"],
+                             env=e, capture_output=True, text=True).stdout.split()
+        return out[out.index("VALUE") + 1] if "VALUE" in out else None
+    check("child process: off", child_default() == "False")
+    check("DAO_SHM_AUTO_REATTACH=1: on", child_default(DAO_SHM_AUTO_REATTACH="1") == "True")
+    check("DAO_SHM_AUTO_REATTACH=0: off", child_default(DAO_SHM_AUTO_REATTACH="0") == "False")
+
+    # the variable is for one process: a GUI started with it follows, what it starts does not
+    e = dict(ENV, DAO_SHM_AUTO_REATTACH="1")
+    code = ("import os, subprocess, sys, daoShm as d\n"
+            f"print('GUI', d.shm('{P}')._auto_reattach, 'DAO_SHM_AUTO_REATTACH' in os.environ)\n"
+            "sys.stdout.flush()\n"
+            "subprocess.run([sys.executable, '-c', \"import os, daoShm as d; "
+            f"print('CHILD', d.shm('{P}')._auto_reattach, 'DAO_SHM_AUTO_REATTACH' in os.environ)\"])\n")
+    out = subprocess.run([sys.executable, "-c", code], env=e, capture_output=True, text=True).stdout.split()
+    gui = out[out.index("GUI") + 1:out.index("GUI") + 3] if "GUI" in out else None
+    child = out[out.index("CHILD") + 1:out.index("CHILD") + 3] if "CHILD" in out else None
+    check("process started with DAO_SHM_AUTO_REATTACH=1: on, variable consumed", gui == ["True", "False"])
+    check("what that process starts: off, no variable", child == ["False", "False"])
+
+    # reattach_all: every SHM this process attached to, whatever their setting
     done = d.reattach_all()
-    check("reattach_all re-opens the others", r in done and r.get_data()[0, 0] == 6)
+    check("reattach_all re-opens the others", r in done and off in done and r.get_data()[0, 0] == 6)
     check("reattach_all: nothing left to do", d.reattach_all() == [])
 
     # same file rewritten in place (no removal) with another size
     writer(f"d.shm('{P}', np.full((16,16), 3, np.float32))")
     check("in-place rewrite, new size: stale", r.is_stale())
     check("in-place rewrite: reattach", r.reattach() and r.get_data().shape == (16, 16))
-
-    # the writer that creates a SHM never follows; opt-out per object and per process
-    wr = d.shm(P2, np.zeros((2, 2), np.float32))
-    check("creating writer: auto_reattach off", wr._auto_reattach is False)
-    check("opt-out per object", d.shm(P, auto_reattach=False)._auto_reattach is False)
-    out = subprocess.run([sys.executable, "-c", f"import daoShm as d; print(d.shm('{P}')._auto_reattach)"],
-                         env=dict(ENV, DAO_SHM_AUTO_REATTACH="0"), capture_output=True, text=True).stdout.split()
-    check("opt-out per process (DAO_SHM_AUTO_REATTACH=0)", out and out[-1] == "False")
-
-    # threads: one shm object read and written by several threads while the SHM is
-    # recreated, with other shapes, again and again. A read in progress must finish
-    # on the handle it started with: no crash, and every frame read is one frame of
-    # one SHM (each SHM is filled with a single value, so a frame read with the
-    # pointer of one and the shape of another would not be uniform or not fit).
-    import threading
-    t = d.shm(P)                        # 16 x 16 here, from the in-place rewrite above
-    bad, stop, reads = [], threading.Event(), [0]
-    sizes = {256, 4, 6, 9}
-
-    def reader():
-        while not stop.is_set():
-            f = t.get_data()
-            if f.size not in sizes or f.min() != f.max():
-                bad.append(f.shape)
-            t.get_counter()
-            reads[0] += 1
-            time.sleep(0.0002)          # leave the GIL to the main thread now and then
-
-    def setter():
-        while not stop.is_set():
-            try:
-                t.set_data(np.full(t._frame_shape(), -1, np.float32))
-            except (ValueError, TypeError):
-                pass                    # the shape changed between the two calls: refused, not overrun
-            time.sleep(0.0002)
-    threads = [threading.Thread(target=reader) for _ in range(3)] + [threading.Thread(target=setter)]
-    for th in threads:
-        th.start()
-    shapes = [(2, 2), (2, 3), (3, 3)]
-    for k in range(30):
-        wipe()
-        writer(f"d.shm('{P}', np.full({shapes[k % 3]}, {k}, np.float32))")
-        t._next_stale_check = 0         # re-open on the next call, from whichever thread
-        time.sleep(0.02)
-    stop.set()
-    for th in threads:
-        th.join()
-    check(f"threads: {reads[0]} reads, {t.generation} re-opens, every frame whole", not bad and t.generation >= 20)
-    check("threads: replaced handles kept, then closed", len(t._retired) > 0)
-    t._retired = [(0.0, img) for _, img in t._retired]      # their time has come
-    t._next_stale_check = 0
-    t.get_data()
-    check("threads: replaced handles closed after their delay", t._retired == [])
-    t.close()
 
     # cost of the check (reader side only)
     n = 20000

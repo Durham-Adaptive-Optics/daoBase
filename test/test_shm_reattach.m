@@ -1,6 +1,6 @@
-% Tests of the automatic follow of a SHM recreated by a pipeline restart, MATLAB
-% binding (src/matlab: daoShm.m, daomex.c): get_data, set_data and get_counter
-% re-open a SHM whose file was removed and made again. The writer runs in another
+% Tests of the follow of a SHM recreated by a pipeline restart, MATLAB binding
+% (src/matlab: daoShm.m, daomex.c): off by default; turned on, get_data, set_data
+% and get_counter re-open a SHM whose file was removed and made again. The writer runs in another
 % process (Python, daoShm.py), as a pipeline does. daomex is built here, in a
 % temporary folder (mkoctfile --mex on Octave, mex on MATLAB).
 %
@@ -39,7 +39,8 @@ chk = @(label, c) fprintf('%s %s\n', pick{1 + logical(c)}, label);
 res = [];
 
 wipe(); writer(sprintf('d.shm(''%s'', np.full((4,4), 1, np.float32))', P));
-r = daoShm(P);
+d0 = daoShm(P);                                % default: off
+r = daoShm(P); r.set_auto_reattach(true);
 d = r.get_data(); c = d(1) == 1; res(end+1) = c; chk('initial data', c);
 c = ~r.is_stale(); res(end+1) = c; chk('not stale', c);
 
@@ -52,6 +53,9 @@ c = r.is_stale(); res(end+1) = c; chk('recreated: stale', c);
 pause(1.1);                                    % checked at most once per second
 d = r.get_data(); c = d(1) == 7 && numel(d) == 6 && r.generation() == 1;
 res(end+1) = c; chk('auto: get_data follows', c);
+d = d0.get_data(); c = d(1) == 1 && numel(d) == 16 && d0.generation() == 0;
+res(end+1) = c; chk('default: stays on the old SHM', c);
+d0.close();
 
 % set_data from a reader handle lands in the new SHM
 wipe(); writer(sprintf('d.shm(''%s'', np.full((2,3), 0, np.float32))', P));
@@ -76,7 +80,7 @@ c = c && numel(d) == 3 && d(1) == 9 && r.generation() == 4; res(end+1) = c; chk(
 
 % a SHM created here (the writer) never follows; a reader opened later does
 w = daoShm(P2, single(zeros(2, 2)));
-r2 = daoShm(P);
+r2 = daoShm(P); r2.set_auto_reattach(true);
 wipe(); writer(sprintf('d.shm(''%s'', np.full((1,4), 2, np.float32))', P));
 writer(sprintf('d.shm(''%s'', np.full((3,3), 8, np.float32))', P2));
 pause(1.1);
@@ -84,14 +88,14 @@ c = numel(r2.get_data()) == 4; res(end+1) = c; chk('a reader opened later follow
 c = numel(w.get_data()) == 4; res(end+1) = c; chk('created SHM: not followed', c);
 w.close(); r2.close(); r.close();
 
-% per-process opt-out: DAO_SHM_AUTO_REATTACH=0
+% per process: DAO_SHM_AUTO_REATTACH=1
 writer(sprintf('d.shm(''%s'', np.ones((2,2), np.float32))', P));
-setenv('DAO_SHM_AUTO_REATTACH', '0');         % read at each open
+setenv('DAO_SHM_AUTO_REATTACH', '1');         % read at each open
 r3 = daoShm(P);
-setenv('DAO_SHM_AUTO_REATTACH', '');
+unsetenv('DAO_SHM_AUTO_REATTACH');
 wipe(); writer(sprintf('d.shm(''%s'', np.full((1,3), 4, np.float32))', P));
 pause(1.1);
-c = numel(r3.get_data()) == 4; res(end+1) = c; chk('DAO_SHM_AUTO_REATTACH=0: off', c);
+c = numel(r3.get_data()) == 3; res(end+1) = c; chk('DAO_SHM_AUTO_REATTACH=1: on', c);
 r3.close();
 
 wipe();

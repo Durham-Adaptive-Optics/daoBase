@@ -29,7 +29,9 @@ test.after(wipe);
 test('a reader follows a restart', async () => {
     wipe();
     write([4, 4], 1);
-    const r = dao.open(file);
+    const d0 = dao.open(file);                // off by default: stays on the SHM it opened
+    assert.strictEqual(d0.autoReattach, false);
+    const r = dao.open(file, { autoReattach: true });
     assert.strictEqual(r.autoReattach, true);
     assert.strictEqual(r.getData()[0], 1);
     assert.strictEqual(r.isStale(), false);
@@ -46,6 +48,9 @@ test('a reader follows a restart', async () => {
     assert.strictEqual(d[0], 7);
     assert.deepStrictEqual(r.shape, [2, 3]);
     assert.strictEqual(r.generation, 1);
+    assert.strictEqual(d0.getData().length, 16, 'default: stays on the old SHM');
+    assert.strictEqual(d0.generation, 0);
+    d0.close();
 
     // setData from a reader handle lands in the new SHM
     wipe();
@@ -86,9 +91,9 @@ test('opt-out, explicit reattach, the writer never follows', async () => {
     w.close();
     fs.rmSync(path.join(os.tmpdir(), `${name}w.im.shm`), { force: true });
 
-    const env = { ...process.env, DAO_SHM_AUTO_REATTACH: '0' };
+    const env = { ...process.env, DAO_SHM_AUTO_REATTACH: '1' };
     const out = execFileSync(process.execPath, ['-e',
         `console.log(require(${JSON.stringify(path.join(__dirname, '..'))}).open(${JSON.stringify(file)}).autoReattach)`],
         { env }).toString().trim();
-    assert.strictEqual(out.split('\n').pop(), 'false', 'DAO_SHM_AUTO_REATTACH=0: off');
+    assert.strictEqual(out.split('\n').pop(), 'true', 'DAO_SHM_AUTO_REATTACH=1: on');
 });

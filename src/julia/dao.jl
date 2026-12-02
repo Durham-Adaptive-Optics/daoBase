@@ -357,11 +357,11 @@ end
 
 # ---------------------------------------------------------------------------
 # Following a SHM recreated by a pipeline restart (the SHM removed and made
-# again). A SHM attached with shm(name) / connect_shm does it by itself: get_data,
-# set_data and get_counter check, at most once per second (one clock read
-# otherwise), whether the path now names a new file, and re-open it. Off with
-# connect_shm(name; auto_reattach=false), set_auto_reattach(image, false) or
-# DAO_SHM_AUTO_REATTACH=0. A SHM created here (the writer) never does.
+# again). A SHM attached with shm(name) / connect_shm can do it by itself: get_data,
+# set_data and get_counter then check, at most once per second (one clock read
+# otherwise), whether the path now names a new file, and re-open it. Off by
+# default; on: connect_shm(name; auto_reattach=true), set_auto_reattach(image, true)
+# or DAO_SHM_AUTO_REATTACH=1. A SHM created here (the writer) never does.
 #
 # get_data returns a view into the SHM (no copy): arrays read before a re-open
 # still point into the old mapping, so the old mapping is kept (retired), not

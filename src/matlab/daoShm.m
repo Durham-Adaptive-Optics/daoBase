@@ -97,9 +97,10 @@ classdef daoShm < handle
         end
 
         % Following a pipeline restart (the SHM removed and made again): a SHM
-        % opened by name does it by itself in get_data, set_data and
-        % get_counter, checking at most once per second. Off: set_auto_reattach(false)
-        % or DAO_SHM_AUTO_REATTACH=0. A SHM created here (the writer) never does.
+        % opened by name can do it by itself in get_data, set_data and
+        % get_counter, checking at most once per second. Off by default; on:
+        % set_auto_reattach(true) or DAO_SHM_AUTO_REATTACH=1. A SHM created here
+        % (the writer) never does.
 
         function stale = is_stale(obj)
             % IS_STALE true if the file at the SHM's path is no longer the one

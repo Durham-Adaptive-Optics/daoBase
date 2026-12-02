@@ -24,7 +24,9 @@ fn follows_a_restart() {
         w.set_data(&[1.0f32; 16]).unwrap();
         std::mem::forget(w); // keep the file, as a writer process that exits
     }
+    let mut d0 = Shm::open(P).unwrap(); // off by default: stays on the SHM it opened
     let mut r = Shm::open(P).unwrap();
+    r.set_auto_reattach(true);
     assert_eq!(r.get_data::<f32>().unwrap()[0], 1.0);
     assert!(!r.is_stale());
 
@@ -40,9 +42,13 @@ fn follows_a_restart() {
     assert_eq!((d.len(), d[0]), (6, 7.0));
     assert_eq!(r.generation(), 1);
     assert_eq!(r.shape()[..2], [2, 3]);
+    assert_eq!(d0.get_data::<f32>().unwrap()[0], 1.0, "default: stays on the old SHM");
+    assert_eq!(d0.generation(), 0);
 
     // set_data from a reader handle lands in the new SHM
     let mut w2 = Shm::open(P).unwrap();
+    w2.set_auto_reattach(true);
+    sleep(Duration::from_millis(1100)); // w2's first check is now: its file is current anyway
     w2.set_data(&[9.0f32; 6]).unwrap();
     assert_eq!(w.get_data::<f32>().unwrap()[0], 9.0);
 

@@ -15,10 +15,11 @@
  *   counter, shape, atype, depth, name, closed   read-only properties
  *   isStale(), reattach(force), setAutoReattach(on), generation
  *
- * A SHM opened by name follows a pipeline restart by itself (the SHM removed and
- * made again): getData, setData, counter and wait check, at most once per second,
- * whether the path now names a new file and re-open it (daoShmFollow), never while
- * a wait is pending. Off: setAutoReattach(false) or DAO_SHM_AUTO_REATTACH=0. A SHM
+ * A SHM opened by name can follow a pipeline restart by itself (the SHM removed and
+ * made again): getData, setData, counter and wait then check, at most once per
+ * second, whether the path now names a new file and re-open it (daoShmFollow), never
+ * while a wait is pending. Off by default; on: setAutoReattach(true) or
+ * DAO_SHM_AUTO_REATTACH=1. A SHM
  * created here (the writer) never does. getData returns a copy, so nothing read
  * before points into the old mapping.
  */
