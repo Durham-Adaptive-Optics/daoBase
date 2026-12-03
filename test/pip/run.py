@@ -108,12 +108,14 @@ def main():
     check(status == 0, 'same from another directory', out)
     if waf_env.get('DAOROOT'):
         status, out = run([py, '-m', 'daobase'], waf_env, tmp)
-        check(status == 1, 'the waf environment of this terminal is detected', out)
-        for line in out.splitlines():
-            if 'WARNING' in line or 'warning(s)' in line:
-                print('      ' + line.strip())
+        if check(status == 1, 'python -m daobase detects the waf environment of this terminal', out):
+            print('      (run on purpose with the DAOROOT, PYTHONPATH and LD_LIBRARY_PATH of this')
+            print('       terminal; the other checks run without them). It reported:')
+            for line in out.splitlines():
+                if 'WARNING: ' in line:
+                    print('        - ' + line.split('WARNING: ', 1)[1].strip())
     else:
-        report('SKIP', 'no waf environment in this terminal (DAOROOT unset)')
+        report('SKIP', 'python -m daobase detects a waf environment: none in this terminal (DAOROOT unset)')
     d = os.path.join(tmp, 'cwd')
     os.makedirs(d)
     open(os.path.join(d, 'dao.py'), 'w').close()
