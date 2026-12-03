@@ -110,10 +110,21 @@ pip install .
 ```
 
 This builds `libdao` and the protobuf modules, and installs the Python modules,
-`libdao`, `daoGpuShmd` and the Python apps `daoServer.py` and `daoShmSem.py`.
-The pip package is named `daobase`, and you import it as `dao`. The C++
-library, the headers and the other language bindings still need the waf
-install above. A SHM created by one install can be read by the other.
+`libdao` and the Python apps `daoServer.py` and `daoShmSem.py`. The pip package
+is named `daobase`, and you import it as `dao`. The C++ library, the headers
+and the other language bindings still need the waf install above. A SHM
+created by one install can be read by the other.
+
+It works on Linux, macOS and Windows, and needs a C compiler:
+
+| | Compiler | GPU SHMs |
+|---|---|---|
+| Linux | `cc`, from the `gcc` or `build-essential` package | when `cuda.h` is found at build time; `daoGpuShmd` is installed too |
+| macOS | `cc`, from the Xcode command-line tools (`xcode-select --install`) | no |
+| Windows | MSVC, from the "Build Tools for Visual Studio" | no |
+
+To check an install, run `python test/pip/run.py` (see
+[`test/pip/`](test/pip/README.md)).
 
 **A terminal uses either a waf install or a pip environment, never both.** The
 waf environment (`DAOROOT`, `PYTHONPATH`, `LD_LIBRARY_PATH`, often set in
