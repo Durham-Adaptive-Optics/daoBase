@@ -17,6 +17,7 @@ import datetime
 #
 import ctypes
 import logging
+import weakref
 import daoLog
 # Load the shared library
 
@@ -41,6 +42,19 @@ daoLib.daoSetLogLevel.restype = None
 # Add function prototype for daoGetLogLevel
 daoLib.daoGetLogLevel.argtypes = []
 daoLib.daoGetLogLevel.restype = ctypes.c_int
+
+# Following a SHM recreated by a restart (daoShmIsStale / daoShmReattach in dao.c).
+# Only readers that ask for it are affected: see shm.reattach() and reattach_all().
+daoLib.daoShmIsStale.restype = ctypes.c_int
+daoLib.daoShmReattach.restype = ctypes.c_int8
+_attached = weakref.WeakSet()   # every shm attached to an existing file (readers)
+daoLib.daoShmAutoReattachDefault.restype = ctypes.c_int
+# off unless DAO_SHM_AUTO_REATTACH=1, or set_auto_reattach_default(True) in this process.
+# The variable is for this process only: read, then removed from its environment, so
+# the processes it starts (a pipeline, real-time code, tmux) never get it. A launcher
+# sets it on the GUIs it starts; nothing they start in turn is affected.
+_AUTO_REATTACH_DEFAULT = daoLib.daoShmAutoReattachDefault() != 0
+os.environ.pop('DAO_SHM_AUTO_REATTACH', None)
 
 def setLogLevel(logLevel):
     """Set the log level for the DAO library.
@@ -385,7 +399,19 @@ class shm:
     DAO_NOTREADY = -3
 
     def __init__(self, fname=None, data=None, nbkw=0, pubPort=5555, subPort=5555, subHost='localhost', logLevel=0, depth=1,
-                 gpu=None, mirror=True):
+                 gpu=None, mirror=True, auto_reattach=None):
+        # auto_reattach: a SHM attached by path (dao.shm(path), not created here)
+        #      follows a SHM recreated by a pipeline restart: get_data, set_data,
+        #      get_meta_data/get_counter, get_history, get_data_next check at most
+        #      once per second (~40 ns per call otherwise, see reattach()).
+        #      None (default): off, unless set_auto_reattach_default(True) was
+        #      called in this process or DAO_SHM_AUTO_REATTACH=1. A SHM created
+        #      here (data given), i.e. the writer that makes it, never does.
+        if auto_reattach is None:
+            auto_reattach = _AUTO_REATTACH_DEFAULT
+        self.generation = 0             # bumped by each reattach(): drop caches made from the old SHM
+        self._auto_reattach = bool(auto_reattach) and data is None
+        self._next_stale_check = 0.0
         # gpu: CUDA device index to create a GPU SHM (payload on the GPU, see
         #      daoShmCreateGpu); only used with data. mirror: keep the /tmp host
         #      copy current, so CPU readers and tools keep working.
@@ -624,6 +650,7 @@ class shm:
                 raise OSError(
                     "daoShm.shm: failed to load shared memory file '%s' "
                     "(dao error %d)" % (fname, result))
+            _attached.add(self)
         # Cache the SHM element type and count once. atype/naxis/size/nelement are
         # written only at creation and never mutated, so set_data() can validate
         # incoming arrays against these cached ints for a few tens of ns instead
@@ -670,6 +697,43 @@ class shm:
     def subThread(self, thread):
         self._subThread = thread
 
+    # --------------------------------------------------------------
+    # Following a SHM recreated by a restart (readers, e.g. GUIs)
+    # --------------------------------------------------------------
+    def is_stale(self):
+        ''' True if the file at this SHM's path is no longer the one this object
+        maps: the SHM was recreated (pipeline restart). False while the file is
+        absent. Two system calls, nothing read through the mapping. '''
+        if not self.image.md:
+            return False
+        return daoLib.daoShmIsStale(ctypes.byref(self.image)) != 0
+
+    def reattach(self, force=False):
+        ''' Re-open this SHM from its path, in place: references to this object
+        stay valid. Only if it is stale, unless force. Returns True if it was
+        re-opened (self.generation is then bumped: the shape, type, counters may
+        have changed), False if not needed or not possible yet (file absent or
+        still being created: call again later; the old mapping is kept).
+        Never closes, removes or resets anything the writer or other readers use.
+        Not thread-safe: no other thread may be reading this object meanwhile.
+        The old handle is closed: raw pointers into it taken earlier (zero-copy
+        views, GPU registrations) become invalid, so code that keeps them must
+        not turn this on (it is off by default). '''
+        if not force and not self.is_stale():
+            return False
+        if daoLib.daoShmReattach(ctypes.byref(self.image)) != self.DAO_SUCCESS:
+            return False
+        self._cache_expected_type()
+        self.last_received_counter = 0
+        self.generation += 1
+        return True
+
+    def _maybe_reattach(self):
+        now = time.monotonic()
+        if now >= self._next_stale_check:
+            self._next_stale_check = now + 1.0
+            self.reattach()
+
     def _frame_shape(self):
         ''' The numpy shape of one frame: the first naxis sizes of the SHM,
         (n,) for a 1-D SHM, (rows, cols) for 2-D, (n0, n1, n2) for 3-D. '''
@@ -710,6 +774,8 @@ class shm:
         # memcpy count and reads the element size from the SHM's own atype, so a
         # mismatch means silent corruption (wrong dtype) or a buffer overrun
         # (too many elements). Costs ~50 ns; the SHM type/geometry is immutable.
+        if self._auto_reattach:
+            self._maybe_reattach()      # after a restart: write into the new SHM, not the removed one
         if self._expected_dtype_num is not None \
                 and data.dtype.num != self._expected_dtype_num:
             raise TypeError(
@@ -742,6 +808,8 @@ class shm:
                 image (e.g. x=slice(5,10), y=slice(10,15) for a 5x5 crop).
                 Same convention as get_data.
         -------------------------------------------------------------- '''
+        if self._auto_reattach:
+            self._maybe_reattach()
 
         if wait == True:
             result = self.daoShmWaitData(ctypes.byref(self.image))
@@ -975,6 +1043,8 @@ class shm:
                 image size, so slicing it before the final dtype cast
                 means only the requested sub-region is actually copied.
         -------------------------------------------------------------- '''
+        if self._auto_reattach:
+            self._maybe_reattach()
         if check == True:
             if spin == True:
                 result = self.daoShmWaitCounter(ctypes.byref(self.image))
@@ -1036,6 +1106,8 @@ class shm:
                 crop). Same convention as get_data - only the requested
                 sub-region is copied out of shared memory per history entry.
         -------------------------------------------------------------- '''
+        if self._auto_reattach:
+            self._maybe_reattach()
 
         # First, check the requested number of items is valid
         fifo_size = self.image.md[0].fifo_size
@@ -1128,6 +1200,8 @@ class shm:
         - verbose: (boolean, default: True), prints its findings
         -------------------------------------------------------------- '''
 
+        if self._auto_reattach:
+            self._maybe_reattach()
         if (index == None):
             # get latest metadata from FIFO
             seg_ptr = ctypes.c_void_p(None)
@@ -1271,3 +1345,28 @@ class shm:
             pass
 
 
+def set_auto_reattach_default(on=True):
+    ''' Make the SHMs this process attaches to from now on (dao.shm(path)) follow
+    a pipeline restart by themselves (see shm.reattach), or not. For a GUI: call
+    it once at start-up. This process only: unlike DAO_SHM_AUTO_REATTACH=1, the
+    processes it starts (a pipeline, real-time code) are not affected. Off by
+    default. A SHM opened earlier keeps its setting. '''
+    global _AUTO_REATTACH_DEFAULT
+    _AUTO_REATTACH_DEFAULT = bool(on)
+
+
+def reattach_all():
+    ''' Re-open every SHM this process attached to (dao.shm(path)) that was
+    recreated since (a pipeline restart). Call it from a GUI timer, about once a
+    second, in the thread that reads the SHMs. Returns the shm objects re-opened:
+    their generation was bumped, so caches made from the old SHM can be dropped.
+    Only this process's own handles change: the writer and other readers,
+    real-time ones included, are not affected. '''
+    done = []
+    for obj in list(_attached):
+        try:
+            if obj.reattach():
+                done.append(obj)
+        except Exception as e:
+            log.warning("reattach_all: %s: %s" % (getattr(obj.image, 'name', b''), e))
+    return done

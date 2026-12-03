@@ -85,11 +85,33 @@ class Shm {
 
     /** Closes the SHM (deferred until a pending wait returns). */
     close() { this._h.close(); }
+
+    /**
+     * Following a pipeline restart (the SHM removed and made again): a SHM opened
+     * with open() can do it by itself in getData, setData, counter and wait, checking
+     * at most once per second. Off by default; on: autoReattach = true,
+     * open(name, { autoReattach: true }) or DAO_SHM_AUTO_REATTACH=1.
+     * A SHM made with create() (the writer) never does.
+     */
+    get autoReattach() { return this._h.autoReattach; }
+    set autoReattach(on) { this._h.setAutoReattach(!!on); }
+    /** Re-opens so far: shape, dtype and counter may have changed. */
+    get generation() { return this._h.generation; }
+    /** true if the file at this SHM's path is no longer the one this handle maps. */
+    isStale() { return this._h.isStale(); }
+    /** Re-open from the path if stale (or always, with force): true if re-opened. */
+    reattach(force = false) { return this._h.reattach(!!force); }
 }
 
-/** Opens an existing SHM. */
-function open(name) {
-    return new Shm(new native.Shm(name));
+/**
+ * Opens an existing SHM.
+ * @param opts   { autoReattach: follow a pipeline restart (default: false, unless
+ *               DAO_SHM_AUTO_REATTACH=1) }
+ */
+function open(name, opts = {}) {
+    const shm = new Shm(new native.Shm(name));
+    if (opts.autoReattach !== undefined) shm.autoReattach = opts.autoReattach;
+    return shm;
 }
 
 /**

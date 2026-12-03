@@ -45,6 +45,9 @@ def options(opt):
 	opt.add_option('--without-javascript', dest='without_javascript', default=False, action='store_true',
              help='do not build the Node.js binding even if node-gyp is found')
 
+	opt.add_option('--without-matlab', dest='without_matlab', default=False, action='store_true',
+             help='do not build the MATLAB/Octave binding (daomex) even if matlab or mkoctfile is found')
+
 def find_protoc(conf):
 	# The generated *.pb.h only compile against the libprotobuf headers of the
 	# same version, so use the protoc installed next to the libprotobuf that
@@ -124,12 +127,30 @@ int main(void) { return 0; }
 	conf.msg('Node.js binding (node-gyp)', 'yes' if conf.env.NODE_GYP else 'no',
 			color='GREEN' if conf.env.NODE_GYP else 'YELLOW')
 
+	# MATLAB / Octave binding (src/matlab, daomex): built with each one found, optional.
+	# MATLAB's mex is taken next to the matlab executable: a `mex` in PATH may be TeX's.
+	conf.env.MKOCTFILE = []
+	conf.env.MATLAB_MEX = []
+	if not conf.options.without_matlab:
+		if not conf.find_program('mkoctfile', var='MKOCTFILE', mandatory=False):
+			conf.env.MKOCTFILE = []
+		matlab = conf.find_program('matlab', var='MATLAB', mandatory=False)
+		if matlab:
+			mex = os.path.join(os.path.dirname(os.path.realpath(matlab[0])), 'mex')
+			if os.access(mex, os.X_OK):
+				conf.env.MATLAB_MEX = [mex]
+	conf.msg('MATLAB binding (mex)', conf.env.MATLAB_MEX[0] if conf.env.MATLAB_MEX else 'no',
+			color='GREEN' if conf.env.MATLAB_MEX else 'YELLOW')
+	conf.msg('Octave binding (mkoctfile --mex)', 'yes' if conf.env.MKOCTFILE else 'no',
+			color='GREEN' if conf.env.MKOCTFILE else 'YELLOW')
+
 	# add some custom locations
 	conf.env.PYTHONDIR		= f'{conf.env.PREFIX}/python'
 	conf.env.DATADIR		= f'{conf.env.PREFIX}/data'
 	conf.env.PKGCONFIGDIR	= f'{conf.env.LIBDIR}/pkgconfig'
 	conf.env.JULIADIR		= f'{conf.env.PREFIX}/julia'
 	conf.env.NODEDIR		= f'{conf.env.PREFIX}/lib/node_modules/dao'
+	conf.env.MATLABDIR		= f'{conf.env.PREFIX}/matlab'
 
 def build_javascript(task):
 	"""node-gyp rebuild in src/javascript, linking the libdao of this build, then
@@ -146,6 +167,36 @@ def build_javascript(task):
 		Logs.error(run.stdout)
 		return run.returncode
 	shutil.copyfile(os.path.join(src, 'build', 'Release', 'dao.node'), task.outputs[0].abspath())
+
+def matlab_mexext():
+	"""MATLAB's MEX file extension on this platform (what mexext returns)."""
+	system, machine = platform.system(), platform.machine().lower()
+	if system == 'Darwin':
+		return 'mexmaca64' if machine in ('arm64', 'aarch64') else 'mexmaci64'
+	if system == 'Windows':
+		return 'mexw64'
+	return 'mexa64'
+
+def build_mex(task):
+	"""daomex.c -> the MEX file of MATLAB (mex) or Octave (mkoctfile --mex), linking
+	the libdao of this build, with an rpath to the installed one"""
+	bld = task.generator.bld
+	src = task.inputs[0].abspath()
+	out = task.outputs[0]
+	flags = ['-I' + bld.path.find_dir('include').abspath(), '-I' + bld.bldnode.abspath(),
+			'-L' + bld.bldnode.find_dir('src').abspath(), '-ldao']
+	rpath = f'-Wl,-rpath,{bld.env.LIBDIR}'
+	if out.suffix() == '.mex':                  # Octave
+		cmd = bld.env.MKOCTFILE + ['--mex'] + flags + [rpath, '-o', out.abspath(), src]
+	else:                                       # MATLAB
+		cmd = bld.env.MATLAB_MEX + flags + [f'LDFLAGS=$LDFLAGS {rpath}',
+				'-outdir', out.parent.abspath(), '-output', 'daomex', src]
+	# objects in the build folder, not next to the source
+	run = subprocess.run(cmd, cwd=out.parent.abspath(), stdout=subprocess.PIPE,
+			stderr=subprocess.STDOUT, text=True)
+	if run.returncode:
+		Logs.error(run.stdout)
+		return run.returncode
 
 def build(bld):
 	bld.env.DEFINES=['WAF=1']
@@ -195,6 +246,19 @@ def build(bld):
 			target='javascript/dao.node')
 		bld.install_files(bld.env.NODEDIR, js.ant_glob('index.js index.d.ts package.json README.md'))
 		bld.install_files(f'{bld.env.NODEDIR}/build/Release', 'javascript/dao.node')
+	# MATLAB / Octave binding: $PREFIX/matlab (addpath(fullfile(getenv('DAOROOT'), 'matlab')))
+	if bld.env.MKOCTFILE or bld.env.MATLAB_MEX:
+		bld.add_group()                         # after libdao is built
+		ml = bld.path.find_dir('src/matlab')
+		targets = []
+		if bld.env.MKOCTFILE:
+			targets.append('matlab/octave/daomex.mex')
+		if bld.env.MATLAB_MEX:
+			targets.append(f'matlab/daomex.{matlab_mexext()}')
+		for target in targets:
+			bld(rule=build_mex, source=[ml.find_node('daomex.c'), bld.path.find_node('include/dao.h')],
+				target=target)
+		bld.install_files(bld.env.MATLABDIR, targets + ml.ant_glob('*.m README.md'))
 	# apps
 	files = glob.glob('apps/*.py')
 	for file in files:

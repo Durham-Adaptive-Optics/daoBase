@@ -3348,8 +3348,174 @@ int_fast8_t daoShmClose(IMAGE *image)
 
     // Mark image as unused
     image->used = 0;
-    
+
     return DAO_SUCCESS;
+}
+
+/*
+ * Following a SHM that was recreated (a pipeline restart), for readers such as
+ * GUIs. Nothing here is called by any other dao function: a process that does
+ * not call daoShmIsStale / daoShmReattach itself is not affected at all, and
+ * the SHM layout and IMAGE are unchanged.
+ *
+ * A restart usually removes the /tmp file and creates a new one: the reader's
+ * mapping still shows the old, deleted file, which never changes again, so
+ * nothing read through it (counter, creation_time) can tell. The path, though,
+ * now names another file: that is what daoShmIsStale compares.
+ */
+
+/* the file at name holds a SHM whose creation has finished: header valid,
+ * creation_time set, then semaphores and fifo_size (set last). Read with stdio,
+ * never mapped, so a file still being created is never touched. */
+static int shm_file_ready(const char *name)
+{
+    IMAGE_METADATA hdr;
+    FILE *f = fopen(name, "rb");
+    size_t got;
+    if (!f)
+        return 0;
+    got = fread(&hdr, 1, sizeof hdr, f);
+    fclose(f);
+    return got == sizeof hdr
+        && hdr.magic == DAO_SHM_MAGIC
+        && hdr.layout == DAO_SHM_LAYOUT_VERSION
+        && hdr.creation_time != 0
+        && hdr.fifo_size >= 1;
+}
+
+/**
+ * @brief 1 if the file at the SHM's path is no longer the one this handle maps
+ * (removed and created again, or rewritten with another size), 0 otherwise,
+ * including while the path does not exist (a restart in progress: keep the old
+ * handle). Two system calls (stat, fstat), nothing read through the mapping.
+ * Meant for readers polling at a low rate (a GUI timer), not for a real-time loop.
+ * On Windows a mapped file cannot be removed or truncated: always 0.
+ */
+int daoShmIsStale(IMAGE *image)
+{
+#ifdef _WIN32
+    (void) image;
+    return 0;
+#else
+    struct stat mapped, current;
+    if (!image || !image->md || image->shmfd < 0)
+        return 0;
+    if (stat(image->name, &current) != 0)
+        return 0;
+    if (fstat(image->shmfd, &mapped) != 0)
+        return 0;
+    if (mapped.st_dev != current.st_dev || mapped.st_ino != current.st_ino)
+        return 1;
+    /* same file rewritten in place (O_TRUNC) with another geometry */
+    return (uint64_t) current.st_size != (uint64_t) image->memsize;
+#endif
+}
+
+/**
+ * @brief Open the SHM at image->name again, in place of this handle, and hand
+ * the previous handle to the caller (in *old) instead of closing it: for a
+ * binding whose earlier reads may still point into the old mapping (Julia's
+ * zero-copy get_data). The caller closes *old (daoShmClose) once nothing uses it.
+ * On any failure nothing changes: the handle is left exactly as it was.
+ * @return DAO_SUCCESS, DAO_NOTREADY (the file is absent or still being
+ * created: call again later), DAO_ERROR (no SHM name in this handle)
+ */
+int_fast8_t daoShmReattachKeep(IMAGE *image, IMAGE *old)
+{
+    char name[DAO_SHM_NAME_LEN];
+    IMAGE fresh;
+
+    if (!image || !old || image->name[0] == '\0')
+        return DAO_ERROR;
+    snprintf(name, sizeof name, "%s", image->name);
+    if (!shm_file_ready(name))
+        return DAO_NOTREADY;
+
+    memset(&fresh, 0, sizeof fresh);
+#ifndef _WIN32
+    fresh.shmfd = -1;
+#endif
+    if (daoShmOpen(name, &fresh) != DAO_SUCCESS)
+    {
+        if (fresh.md)
+            daoShmClose(&fresh);
+        return DAO_NOTREADY;
+    }
+    *old = *image;
+    *image = fresh;
+    return DAO_SUCCESS;
+}
+
+/**
+ * @brief Open the SHM at image->name again, in place of this handle.
+ * The new file is opened first: the old handle is closed and replaced only
+ * once that succeeded, so on any failure it is left exactly as it was.
+ * Closing the old handle only drops this process's own mapping, file and
+ * semaphore handles (sem_close, never sem_unlink; its own semaphore locks):
+ * nothing shared with the writer or other readers changes.
+ * @return DAO_SUCCESS, DAO_NOTREADY (the file is absent or still being
+ * created: call again later), DAO_ERROR (no SHM name in this handle)
+ */
+int_fast8_t daoShmReattach(IMAGE *image)
+{
+    IMAGE old;
+    int_fast8_t r = daoShmReattachKeep(image, &old);
+    if (r == DAO_SUCCESS)
+        daoShmClose(&old);
+    return r;
+}
+
+/**
+ * @brief Whether a SHM attached by path follows a restart by itself, in the
+ * bindings (Python, Rust, Julia, MATLAB, Node.js), unless the program says
+ * otherwise for a handle: no, unless the environment sets
+ * DAO_SHM_AUTO_REATTACH to 1, true, yes or on. Off by default, so existing
+ * programs behave as before; a program that wants it (a GUI) turns it on.
+ */
+int daoShmAutoReattachDefault(void)
+{
+    static const char *on[] = {"1", "true", "yes", "on"};
+    const char *v = getenv("DAO_SHM_AUTO_REATTACH");
+    char low[8];
+    size_t i;
+    if (!v)
+        return 0;
+    for (i = 0; i + 1 < sizeof low && v[i]; i++)
+        low[i] = (char) tolower((unsigned char) v[i]);
+    low[i] = '\0';
+    for (i = 0; i < sizeof on / sizeof on[0]; i++)
+        if (strcmp(low, on[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/**
+ * @brief For the bindings' automatic follow: at most once per second (the time
+ * of the next check is kept by the caller in *next_check, 0 to check now),
+ * re-open the handle if the SHM was recreated (daoShmIsStale, daoShmReattach).
+ * Otherwise one clock read (vDSO, ~20 ns). The caller must make sure nothing
+ * reads this handle meanwhile (another thread, a pending wait).
+ * @return 1 if the handle was re-opened, 0 otherwise
+ */
+int daoShmFollow(IMAGE *image, double *next_check)
+{
+#ifdef _WIN32
+    (void) image; (void) next_check;
+    return 0;            /* a mapped file cannot be removed or truncated on Windows */
+#else
+    struct timespec ts;
+    double now;
+    if (!image || !next_check)
+        return 0;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    now = (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+    if (now < *next_check)
+        return 0;
+    *next_check = now + 1.0;
+    if (!daoShmIsStale(image))
+        return 0;
+    return daoShmReattach(image) == DAO_SUCCESS;
+#endif
 }
 
 /**
