@@ -4,6 +4,7 @@
 Read/Write access to SHM. Tjhe old interface is still available as shmOld object if needed
 '''
 import os, sys, struct
+import tempfile
 import numpy as np
 # import astropy.io.fits as pf
 import time
@@ -21,7 +22,8 @@ import weakref
 import daoLog
 # Load the shared library
 
-logFile = "/tmp/daolog.txt"
+# Windows has no /tmp: its temporary folder (a waf install sets daolog.txt below)
+logFile = os.path.join(tempfile.gettempdir(), "daolog.txt") if sys.platform == "win32" else "/tmp/daolog.txt"
 # pip install daobase: the libdao of that install, next to this file (daobase/)
 _pipLib = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'daobase',
                        {'darwin': 'libdao.dylib', 'win32': 'dao.dll'}.get(sys.platform, 'libdao.so'))
