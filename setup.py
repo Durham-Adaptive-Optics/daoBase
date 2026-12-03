@@ -123,8 +123,12 @@ class build_dao(Command):
                                    macros=[('_CRT_SECURE_NO_WARNINGS', None)])
         out_dir = os.path.join(self.build_lib, 'daobase')
         os.makedirs(out_dir, exist_ok=True)
-        # dao.dll; its import library (dao.lib) stays in build_temp
-        compiler.link_shared_lib(objects, 'dao', output_dir=out_dir, libraries=['advapi32', 'winmm'])
+        # linked as a C extension is (SHARED_OBJECT, which gives /DLL: link_shared_lib
+        # uses the flags of a static library, with no /DLL). export_symbols=[] puts the
+        # import library (dao.lib, dao.exp) in build_temp, not in the package; the
+        # functions are exported by the DLL_EXPORT of dao.h.
+        compiler.link(compiler.SHARED_OBJECT, objects, 'dao.dll', output_dir=out_dir,
+                      libraries=['advapi32', 'winmm'], export_symbols=[])
 
 
 class build_with_dao(build):
