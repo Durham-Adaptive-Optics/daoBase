@@ -22,7 +22,18 @@ import daoLog
 # Load the shared library
 
 logFile = "/tmp/daolog.txt"
-if sys.platform == "linux" or sys.platform == "linux2":
+# pip install daobase: the libdao of that install, next to this file (daobase/)
+_pipLib = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'daobase',
+                       'libdao.dylib' if sys.platform == "darwin" else 'libdao.so')
+if os.path.isfile(_pipLib):
+    daoLib = ctypes.CDLL(_pipLib)
+    # libdao starts daoGpuShmd (GPU SHMs) from PATH: add the bin/ of this
+    # environment, where pip put it, for a python run without activating it
+    import sysconfig
+    _pipBin = sysconfig.get_path('scripts')
+    if _pipBin and _pipBin not in os.environ.get('PATH', '').split(os.pathsep):
+        os.environ['PATH'] = os.environ.get('PATH', '') + os.pathsep + _pipBin
+elif sys.platform == "linux" or sys.platform == "linux2":
     daoLib = ctypes.CDLL('libdao.so')
 elif sys.platform == "darwin":
     daoroot = os.getenv('DAOROOT')

@@ -100,6 +100,40 @@ non-root sudo user. It's there for anyone changing `install.sh` itself, to
 check it still works end to end before it reaches a real machine — not
 something you need as a regular user.
 
+## Python only: `pip install`
+
+For the Python API alone (`import dao`), in any Python environment (a venv,
+without conda or `DAOROOT`), from the repo root:
+
+```bash
+pip install .
+```
+
+This builds `libdao` and the protobuf modules, and installs the Python modules,
+`libdao`, `daoGpuShmd` and the Python apps `daoServer.py` and `daoShmSem.py`.
+The pip package is named `daobase`, and you import it as `dao`. The C++
+library, the headers and the other language bindings still need the waf
+install above. A SHM created by one install can be read by the other.
+
+**A terminal uses either a waf install or a pip environment, never both.** The
+waf environment (`DAOROOT`, `PYTHONPATH`, `LD_LIBRARY_PATH`, often set in
+`~/.bashrc`) takes priority over the pip environment, and nothing tells you so.
+Before you use a pip environment in such a terminal, run:
+
+```bash
+unset PYTHONPATH LD_LIBRARY_PATH DAOROOT
+```
+
+To see which `dao` a Python environment uses, run:
+
+```bash
+python -m daobase
+```
+
+It prints the `dao.py` and `libdao` in use, and the `daoGpuShmd` that `libdao`
+would start. It warns if anything shadows the pip install, and exits with
+status 1 if it finds a problem.
+
 ## Manual install (step by step)
 
 The installer above automates everything below; this is kept as a reference
