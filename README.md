@@ -103,7 +103,9 @@ something you need as a regular user.
 ## Python only: `pip install`
 
 For the Python API alone (`import dao`), in any Python environment (a venv,
-without conda or `DAOROOT`), from the repo root:
+without conda or `DAOROOT`). Step-by-step instructions for each system,
+including Windows from a new installation, are in
+[pip-install.md](pip-install.md). From the repo root:
 
 ```bash
 pip install .
