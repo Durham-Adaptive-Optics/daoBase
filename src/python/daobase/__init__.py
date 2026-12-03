@@ -13,8 +13,11 @@ except Exception:                       # not installed with pip
     __version__ = 'unknown'
 
 
+# the file name of libdao in this package, per platform (see setup.py)
+LIBDAO_NAME = {'darwin': 'libdao.dylib', 'win32': 'dao.dll'}.get(sys.platform, 'libdao.so')
+
+
 def libdao_path():
     """the path of the libdao of the pip install, or None"""
-    name = 'libdao.dylib' if sys.platform == 'darwin' else 'libdao.so'
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LIBDAO_NAME)
     return path if os.path.isfile(path) else None

@@ -26,7 +26,7 @@ GPU_DAEMON_DIR = os.path.join('build-pip', 'bin')      # relative: data_files wa
 
 def version():
     """the VERSION of the wscript"""
-    with open(os.path.join(HERE, 'wscript')) as f:
+    with open(os.path.join(HERE, 'wscript'), encoding='utf-8') as f:
         return re.search(r"^VERSION\s*=\s*'([^']+)'", f.read(), re.M).group(1)
 
 
@@ -57,9 +57,11 @@ class build_dao(Command):
 
     def initialize_options(self):
         self.build_lib = None
+        self.build_temp = None
 
     def finalize_options(self):
         self.set_undefined_options('build_py', ('build_lib', 'build_lib'))
+        self.set_undefined_options('build', ('build_temp', 'build_temp'))
 
     def run(self):
         os.makedirs(self.build_lib, exist_ok=True)
@@ -83,6 +85,8 @@ class build_dao(Command):
         elif system == 'Darwin':
             sources, name = ['dao.c', 'daoGpu.c', 'daoThreadPosix.c'], 'libdao.dylib'
             flags, libs = ['-dynamiclib', '-fPIC', f'-Wl,-install_name,@loader_path/{name}'], ['-ldl']
+        elif system == 'Windows':
+            return self.build_libdao_msvc()
         else:
             raise RuntimeError(f'pip install of daobase is not supported on {system}: use waf')
         cc = shlex.split(os.environ.get('CC', 'cc'))
@@ -106,6 +110,21 @@ class build_dao(Command):
                         os.path.join(HERE, 'src', 'c', 'daoGpuShmd.c'), '-o', os.path.join(GPU_DAEMON_DIR, 'daoGpuShmd')]
             self.announce(' '.join(cmd), level=2)
             subprocess.check_call(cmd)
+
+    def build_libdao_msvc(self):
+        """Windows: dao.dll with MSVC, found and set up by setuptools, as for any C
+        extension (the "Build Tools for Visual Studio" must be installed). The same
+        sources and libraries as the Windows build of waf; no GPU SHMs, no daoGpuShmd."""
+        from distutils.ccompiler import new_compiler    # setuptools' own distutils
+        compiler = new_compiler()
+        sources = [os.path.join(HERE, 'src', 'c', s) for s in ('dao.c', 'daoGpu.c', 'daoThreadWin32.c')]
+        objects = compiler.compile(sources, output_dir=self.build_temp,
+                                   include_dirs=[os.path.join(HERE, 'include')],
+                                   macros=[('_CRT_SECURE_NO_WARNINGS', None)])
+        out_dir = os.path.join(self.build_lib, 'daobase')
+        os.makedirs(out_dir, exist_ok=True)
+        # dao.dll; its import library (dao.lib) stays in build_temp
+        compiler.link_shared_lib(objects, 'dao', output_dir=out_dir, libraries=['advapi32', 'winmm'])
 
 
 class build_with_dao(build):

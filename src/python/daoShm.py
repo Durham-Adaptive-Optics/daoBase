@@ -24,9 +24,9 @@ import daoLog
 logFile = "/tmp/daolog.txt"
 # pip install daobase: the libdao of that install, next to this file (daobase/)
 _pipLib = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'daobase',
-                       'libdao.dylib' if sys.platform == "darwin" else 'libdao.so')
+                       {'darwin': 'libdao.dylib', 'win32': 'dao.dll'}.get(sys.platform, 'libdao.so'))
 if os.path.isfile(_pipLib):
-    daoLib = ctypes.CDLL(_pipLib)
+    daoLib = ctypes.WinDLL(_pipLib) if sys.platform == "win32" else ctypes.CDLL(_pipLib)
     # libdao starts daoGpuShmd (GPU SHMs) from PATH: add the bin/ of this
     # environment, where pip put it, for a python run without activating it
     import sysconfig
