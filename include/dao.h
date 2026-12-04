@@ -544,6 +544,12 @@ extern "C" {
     // open / close
     DLL_EXPORT int_fast8_t daoShmOpen(const char* name, IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmClose(IMAGE* image);
+    // follow a SHM recreated by a restart (readers, e.g. GUIs; never called by dao itself)
+    DLL_EXPORT int daoShmIsStale(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmReattach(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmReattachKeep(IMAGE* image, IMAGE* old);
+    DLL_EXPORT int daoShmAutoReattachDefault(void);
+    DLL_EXPORT int daoShmFollow(IMAGE* image, double* next_check);
 
     // write
     DLL_EXPORT int_fast8_t daoShmSetData(IMAGE* image, void* im, uint32_t nbVal);
@@ -551,6 +557,7 @@ extern "C" {
     DLL_EXPORT int_fast8_t daoShmSetDataPart(IMAGE* image, char* im, uint32_t nbVal, uint32_t position,
         uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
     DLL_EXPORT int_fast8_t daoShmSetDataPartFinalize(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmSetDataPartFinalizeAt(IMAGE* image, int64_t ns);
     DLL_EXPORT int_fast8_t daoShmCombine(IMAGE** imageCube, IMAGE* image, int nbChannel, int nbVal);
 
     // read
@@ -561,6 +568,7 @@ extern "C" {
     DLL_EXPORT int_fast8_t daoShmResetReadTail(IMAGE* image, uint32_t* segment_idx, uint64_t* segment_cnt0);
     DLL_EXPORT uint64_t    daoShmGetCounter(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmTimestampShm(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmTimestampShmAt(IMAGE* image, int64_t ns);
 
     // wait / synchronize
     // daoShmWait waits for the next frame on a semaphore of the SHM no other reader

@@ -1,7 +1,7 @@
 # daoBase [![CI Workflow](https://github.com/Durham-Adaptive-Optics/daoBase/actions/workflows/main.yml/badge.svg)](https://github.com/Durham-Adaptive-Optics/daoBase/actions/workflows/main.yml) [![DOI](https://zenodo.org/badge/506638374.svg)](https://doi.org/10.5281/zenodo.17264151)
 `daoBase` is the core library of **DAO** (Durham Adaptive Optics), a real-time control framework for adaptive optics instruments. It provides the shared-memory (`dao.shm`) and messaging primitives that every other DAO repository builds on: fixed-layout `IMAGE`/`IMAGE_METADATA` shared-memory buffers for passing frames, slopes, and commands between real-time processes with minimal latency, a ZMQ-based command/event/logging layer, and a component/state-machine framework (`daoComponent`) for structuring long-running RTC processes.
 
-The core is written in C, with a C++ layer built on top for the component/threading/state-machine framework, and bindings for Python, Rust, Julia, and MATLAB — so a pipeline can mix languages freely while every process still talks over the same shared-memory buffers. See [`daoTools`](https://github.com/Durham-Adaptive-Optics/daoTools) for the application layer (centroiding, reconstruction, loop control, GUIs) built on top of this library.
+The core is written in C, with a C++ layer built on top for the component/threading/state-machine framework, and bindings for Python, Rust, Julia, MATLAB and JavaScript (Node.js) — so a pipeline can mix languages freely while every process still talks over the same shared-memory buffers. See [`daoTools`](https://github.com/Durham-Adaptive-Optics/daoTools) for the application layer (centroiding, reconstruction, loop control, GUIs) built on top of this library.
 
 ## Network SHMs
 
@@ -109,6 +109,53 @@ runs `install.sh` on a disposable, fresh Ubuntu/Rocky container as a
 non-root sudo user. It's there for anyone changing `install.sh` itself, to
 check it still works end to end before it reaches a real machine — not
 something you need as a regular user.
+
+## Python only: `pip install`
+
+For the Python API alone (`import dao`), in any Python environment (a venv,
+without conda or `DAOROOT`). Step-by-step instructions for each system,
+including Windows from a new installation, are in
+[pip-install.md](pip-install.md). From the repo root:
+
+```bash
+pip install .
+```
+
+This builds `libdao` and the protobuf modules, and installs the Python modules,
+`libdao` and the Python apps `daoServer.py` and `daoShmSem.py`. The pip package
+is named `daobase`, and you import it as `dao`. The C++ library, the headers
+and the other language bindings still need the waf install above. A SHM
+created by one install can be read by the other.
+
+It works on Linux, macOS and Windows, and needs a C compiler:
+
+| | Compiler | GPU SHMs |
+|---|---|---|
+| Linux | `cc`, from the `gcc` or `build-essential` package | when `cuda.h` is found at build time; `daoGpuShmd` is installed too |
+| macOS | `cc`, from the Xcode command-line tools (`xcode-select --install`) | no |
+| Windows | MSVC, from the "Build Tools for Visual Studio" | no |
+
+To check an install, run `python test/pip/run.py` (see
+[`test/pip/`](test/pip/README.md)).
+
+**A terminal uses either a waf install or a pip environment, never both.** The
+waf environment (`DAOROOT`, `PYTHONPATH`, `LD_LIBRARY_PATH`, often set in
+`~/.bashrc`) takes priority over the pip environment, and nothing tells you so.
+Before you use a pip environment in such a terminal, run:
+
+```bash
+unset PYTHONPATH LD_LIBRARY_PATH DAOROOT
+```
+
+To see which `dao` a Python environment uses, run:
+
+```bash
+python -m daobase
+```
+
+It prints the `dao.py` and `libdao` in use, and the `daoGpuShmd` that `libdao`
+would start. It warns if anything shadows the pip install, and exits with
+status 1 if it finds a problem.
 
 ## Manual install (step by step)
 
@@ -233,6 +280,7 @@ export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$DAOROOT/lib:$DAOROOT/lib64
 export PATH=$PATH:$HOME/bin:$HOME/DAOROOT/bin
 export PYTHONPATH=$PYTHONPATH:$DAOROOT/python
 export PKG_CONFIG_PATH=$PKG_CONFIG_PATH:$DAOROOT/lib/pkgconfig
+export NODE_PATH=$NODE_PATH:$DAOROOT/lib/node_modules   # JavaScript binding: require('dao')
 
 ```
 For MACOS, add the following variables in your environment
@@ -255,6 +303,9 @@ waf configure --prefix=$DAOROOT
 waf
 waf install
 ```
+When `node` and `node-gyp` are found (`apt install nodejs node-gyp`), waf also builds the
+JavaScript binding and installs it to `$DAOROOT/lib/node_modules/dao`
+(`waf configure --without-javascript` to skip it).
 
 # Documentation
 Documents are built using doxygen and sphinx. To build the documents use the following command
