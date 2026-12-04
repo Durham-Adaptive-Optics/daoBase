@@ -2218,6 +2218,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "daoShmNetd: data port %d busy\n", cfg.data_port);
         return 1;
     }
+    /* the catalog's version starts from the clock: the versions of a restarted service
+     * never repeat those its peers remember (they fetch a catalog when its version
+     * differs: a restart counting again from 1 could hide its new SHMs) */
+    catalog_version = (uint64_t) dn_real_ns();
     scan_local();
     adopt_leftovers();
     logmsg(0, "domain %s, SHMs in %s, data port %d, control 127.0.0.1:%d, discovery %s",
