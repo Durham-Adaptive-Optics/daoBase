@@ -14,6 +14,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -286,6 +287,55 @@ def test_a_restarted_service_takes_its_replicas_over(services):
     assert _eventually(lambda: r.get_data()[0] == 2, 8.0)     # the same open replica: frames again
     assert daoNet.keywords(r)['NET_LINK'] == 1
     assert np.array_equal(daoShm.shm('nodeA:kept2').get_data(), np.full(4, 2))   # a new open too
+
+
+_WRITER = """
+import sys, time, numpy as np, daoShm
+s = daoShm.shm(sys.argv[1], np.zeros((32, 32), np.float32)); k = 0
+while True:
+    k += 1; s.set_data(np.full((32, 32), k, np.float32)); time.sleep(0.01)
+"""
+
+
+def _writer(name):
+    """A writer process at 100 Hz, as a real one (it creates the SHM, in place if it exists)."""
+    return subprocess.Popen([sys.executable, '-c', _WRITER, f"{A['dir']}/{name}.im.shm"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _frames_in(path, seconds):
+    """Frames a new reader process (as reader.py) of `path` (a name) gets in so many seconds."""
+    code = ('import sys, time, daoShm\n'
+            'r = daoShm.shm(sys.argv[1]); n = 0; t0 = time.monotonic()\n'
+            'while time.monotonic() - t0 < float(sys.argv[2]):\n'
+            '    n += r.get_data(check=True, timeout=0.5) is not None\n'
+            'print(n)\n')
+    out = subprocess.run([sys.executable, '-c', code, path, str(seconds)], capture_output=True, text=True,
+                         env=dict(os.environ, DAO_NET_CONTROL=str(B['control'])))
+    assert out.stdout.strip(), out.stderr[-800:]
+    return int(out.stdout.strip().splitlines()[-1])
+
+
+def test_the_writer_restarts_while_no_one_reads(services):
+    """Reader stopped, writer stopped, a reader started first, then the writer: frames."""
+    w = _writer('restartW')
+    try:
+        _wait_listed('restartW')
+        path = 'nodeA:restartW'                               # opened by name, as a program does
+        assert _frames_in(path, 2) > 20                       # ~25 Hz
+        w.kill(); w.wait()                                    # reader gone, then the writer
+        time.sleep(1.5)
+        assert _frames_in(path, 1.5) <= 1                     # a reader before the writer: nothing new
+        w = _writer('restartW')                               # the writer again: the SHM recreated in place
+        time.sleep(2.5)
+        assert _frames_in(path, 2) > 20
+        w.kill(); w.wait()
+        time.sleep(1.0)
+        w = _writer('restartW')                               # and once more
+        time.sleep(2.5)
+        assert _frames_in(path, 2) > 20
+    finally:
+        w.kill()
 
 
 def test_a_stopped_service_leaves_no_unused_replica(services):
