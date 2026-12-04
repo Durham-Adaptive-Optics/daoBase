@@ -201,6 +201,7 @@ def test_the_link_goes_down_and_comes_back(services):
     assert _eventually(lambda: daoNet.keywords(r)['NET_LINK'] == 1 and r.get_data()[0] == 3, 12.0)
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='unused replicas are dropped on Linux only')
 def test_an_unused_replica_is_dropped_a_kept_one_not(services):
     _source('idle', np.zeros(8, np.float32))
     _source('kept', np.zeros(8, np.float32))
@@ -338,6 +339,7 @@ def test_the_writer_restarts_while_no_one_reads(services):
         w.kill()
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux only: it tells which replicas are mapped')
 def test_a_stopped_service_leaves_no_unused_replica(services):
     _source('unused', np.zeros(4, np.float32))
     _wait_listed('unused')

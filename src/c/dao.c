@@ -1378,7 +1378,6 @@ int_fast8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis,
 	HANDLE shmFm; // shared memory file mapping object
 #else
     int shmFd; // shared memory file descriptor
-    int result;
 #endif
 	
     for(i=0; i<naxis; i++)
@@ -1578,9 +1577,24 @@ int_fast8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis,
 #else
         //sprintf(shmName, "%s/%s.im.shm", SHAREDMEMDIR, name);
         sprintf(shmName, "%s", name);
-        shmFd = open(shmName, O_RDWR | O_CREAT | O_TRUNC, (mode_t)0600);
+        /* An SHM created again (a writer restarting) is never truncated in place: a
+         * process mapping it (a reader, the network service) would get SIGBUS on its
+         * next access. The same size: the same file, zeroed below, its readers keep
+         * working. Another size: a new file in its place; the processes mapping the
+         * old one keep it, intact (daoShmIsStale tells them). */
+        int reused = 0;
+        {
+            struct stat st;
+            if (stat(shmName, &st) == 0) {
+                if ((uint64_t) st.st_size == (uint64_t) sharedsize)
+                    reused = 1;
+                else
+                    unlink(shmName);
+            }
+        }
+        shmFd = open(shmName, O_RDWR | O_CREAT, (mode_t)0600);
 
-        if (shmFd == -1) 
+        if (shmFd == -1)
         {
             daoError("Error opening file (%s) for writing\n", shmName);
             exit(0);
@@ -1590,29 +1604,22 @@ int_fast8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis,
         image->shmfd = shmFd;
         image->memsize = sharedsize;
 
-        result = lseek(shmFd, sharedsize-1, SEEK_SET);
-        if (result == -1) 
+        if (ftruncate(shmFd, (off_t) sharedsize) != 0)    /* a new file: its size; the same: no change */
         {
             close(shmFd);
-            daoError("Error calling lseek() to 'stretch' the file\n");
-            exit(0);
-        }
-
-        result = write(shmFd, "", 1);
-        if (result != 1) 
-        {
-            close(shmFd);
-            perror("Error writing last byte of the file");
+            perror("Error sizing the SHM file");
             exit(0);
         }
 
         map = (IMAGE_METADATA*) mmap(0, sharedsize, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
-        if (map == MAP_FAILED) 
+        if (map == MAP_FAILED)
         {
             close(shmFd);
             perror("Error mmapping the file");
             exit(0);
         }
+        if (reused)                                   /* a new file is zero already */
+            memset(map, 0, sharedsize);
 #endif
 	
         image->md = (IMAGE_METADATA*) map;
