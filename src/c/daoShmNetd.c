@@ -276,7 +276,11 @@ static uint64_t shm_stamp(const char *path)
 }
 
 /** The header of an SHM file: 0 and info filled, or -1 (not a dao SHM, a replica). */
-static int read_shm_header(const char *path, ShmInfo *info)
+#define REPLICA_OWNER_TAG "a network replica, owner: "   /* NET_REPLICA's comment, then the node */
+
+/** An SHM file's description, read from its header (no SHM opened): 0 an SHM of this
+ * machine, 1 a replica (owner: its machine, "" if unknown), -1 not usable. */
+static int read_shm_file(const char *path, ShmInfo *info, char *owner, size_t olen)
 {
     IMAGE_METADATA md;
     IMAGE_KEYWORD kw;
@@ -306,13 +310,21 @@ static int read_shm_header(const char *path, ShmInfo *info)
         fclose(f);
         return -1;
     }
-    /* a replica (its keyword NET_REPLICA) is not ours to offer */
+    /* a replica: its keyword NET_REPLICA, its owner in the comment (the value holds
+     * 15 characters only) */
+    if (owner && olen)
+        owner[0] = '\0';
     if (md.NBkw > 0 && fseek(f, (long) offset, SEEK_SET) == 0)
-        for (i = 0; i < md.NBkw && fread(&kw, sizeof kw, 1, f) == 1; i++)
-            if (strncmp(kw.name, "NET_REPLICA", sizeof kw.name) == 0)
+        for (i = 0; i < md.NBkw && !replica && fread(&kw, sizeof kw, 1, f) == 1; i++)
+            if (strncmp(kw.name, "NET_REPLICA", sizeof kw.name) == 0) {
+                size_t tag = strlen(REPLICA_OWNER_TAG);
                 replica = 1;
+                kw.comment[sizeof kw.comment - 1] = '\0';
+                if (owner && olen && strncmp(kw.comment, REPLICA_OWNER_TAG, tag) == 0)
+                    snprintf(owner, olen, "%s", kw.comment + tag);
+            }
     fclose(f);
-    if (replica || el == 0)
+    if (el == 0)
         return -1;
     memset(info, 0, sizeof *info);
     info->naxis = md.naxis;
@@ -322,7 +334,13 @@ static int read_shm_header(const char *path, ShmInfo *info)
         info->size[i] = i < md.naxis ? md.size[i] : 1;
     info->fifo = fifo;
     info->gpu = md.gpu_magic != 0;
-    return 0;
+    return replica;
+}
+
+/** An SHM of this machine, to offer (a replica is not): 0, or -1. */
+static int read_shm_header(const char *path, ShmInfo *info)
+{
+    return read_shm_file(path, info, NULL, 0) == 0 ? 0 : -1;
 }
 
 static int is_our_replica(const char *path);
@@ -1413,6 +1431,7 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
     k = &r->img.kw[meta->nbkw];
     k->type = 'S';
     snprintf(k->value.valstr, sizeof k->value.valstr, "%.15s", r->node);   /* 15 characters: the value's room */
+    snprintf(k->comment, sizeof k->comment, REPLICA_OWNER_TAG "%.50s", r->node);   /* the whole name */
 keywords:
     for (i = 0; i < meta->nbkw; i++) {                  /* the source's own keywords */
         k = &r->img.kw[i];
@@ -1569,6 +1588,15 @@ static void *replica_thread(void *arg)
         char addr[64], owner[64];
         int port;
         if (find_remote(r->node, r->name, addr, sizeof addr, &port, owner, sizeof owner, NULL) == 0) {
+            if (!r->node[0]) {                          /* adopted: its owner is known now */
+                dn_lock(&replicas_lock);
+                dn_lock(&r->m);
+                snprintf(r->node, sizeof r->node, "%s", owner);
+                snprintf(r->key, sizeof r->key, "%s:%s", owner, r->name);
+                r->limit = rate_for(owner, r->name);
+                dn_unlock(&r->m);
+                dn_unlock(&replicas_lock);
+            }
             if (replica_session(r, addr, port) == 0) {
                 backoff = 250;
                 if (!r->stop)
@@ -1676,6 +1704,80 @@ static void replica_destroy(Replica *r, int remove_file)
     free(r);
 }
 
+/** A replica of an owner not known yet (adopted at start): by its name. replicas_lock held. */
+static Replica *replica_find_name(const char *name)
+{
+    Replica *r;
+    for (r = replicas; r; r = r->next)
+        if (!r->node[0] && strcmp(r->name, name) == 0)
+            return r;
+    return NULL;
+}
+
+/** A new replica of owner:name (owner "": found by name when it connects), its threads
+ * started; adopted: an existing replica file, opened, used as it is. replicas_lock held. */
+static Replica *replica_new(const char *owner, const char *name, IMAGE *adopted)
+{
+    Replica *r = (Replica *) calloc(1, sizeof *r);
+    if (!r)
+        return NULL;
+    snprintf(r->node, sizeof r->node, "%s", owner);
+    snprintf(r->name, sizeof r->name, "%s", name);
+    snprintf(r->key, sizeof r->key, "%s:%s", owner[0] ? owner : "?", name);
+    shm_path(r->path, sizeof r->path, cfg.prefix, name);
+    r->s = DN_INVALID;
+    r->used_ns = dn_mono_ns();
+    r->limit = rate_for(owner, name);                   /* set by this service only */
+    if (adopted) {
+        r->img = *adopted;
+        r->created = 1;
+        r->bytes = (size_t) r->img.md[0].nelement * atype_size(r->img.md[0].atype);
+        r->my_cnt = replica_counter(r);
+        daoShmClaimSem(&r->img);                        /* as replica_create does */
+    }
+    dn_mutex_init(&r->m);
+    dn_cond_init(&r->c);
+    r->threads = 2;
+    r->next = replicas;
+    replicas = r;
+    if (dn_thread(replica_thread, r) != 0)
+        r->threads--;
+    if (dn_thread(replica_watch_thread, r) != 0)
+        r->threads--;
+    logmsg(0, "%s: replicating into %s%s", r->key, r->path, adopted ? " (left by a previous service)" : "");
+    return r;
+}
+
+/* Replicas left in the SHM directory by a previous service (stopped, or crashed): taken
+ * over in place, so that the processes still mapping them get frames again, and a new
+ * open finds a live replica, not a dead one. Unused ones go after --idle (Linux). */
+static void adopt_entry(const char *path, const char *entry, void *arg)
+{
+    char name[256], owner[64];
+    size_t n = strlen(entry) - 7, plen = strlen(cfg.prefix);
+    ShmInfo info;
+    IMAGE img;
+    (void) arg;
+    if (n <= plen || n - plen >= sizeof name || strncmp(entry, cfg.prefix, plen) != 0)
+        return;
+    memcpy(name, entry + plen, n - plen);
+    name[n - plen] = '\0';
+    if (read_shm_file(path, &info, owner, sizeof owner) != 1 || info.gpu || info.fifo != 1)
+        return;
+    memset(&img, 0, sizeof img);
+    if (daoShmOpen(path, &img) != DAO_SUCCESS)
+        return;
+    dn_lock(&replicas_lock);
+    if (replica_find_name(name) || !replica_new(owner, name, &img))
+        daoShmClose(&img);
+    dn_unlock(&replicas_lock);
+}
+
+static void adopt_leftovers(void)
+{
+    dn_list_dir(cfg.dir, ".im.shm", adopt_entry, NULL);
+}
+
 /** WANT: the local path of `spec`, waited for up to timeout_ms. 0, or -1 with why. */
 static int want(const char *spec, int keep, int timeout_ms, char *path, size_t plen, char *why, size_t wlen)
 {
@@ -1705,30 +1807,14 @@ static int want(const char *spec, int keep, int timeout_ms, char *path, size_t p
     snprintf(key, sizeof key, "%s:%s", owner, name);
     dn_lock(&replicas_lock);
     r = replica_find(key);
+    if (!r)
+        r = replica_find_name(name);                    /* adopted at start, its owner unknown */
+    if (!r)
+        r = replica_new(owner, name, NULL);
     if (!r) {
-        r = (Replica *) calloc(1, sizeof *r);
-        if (!r) {
-            dn_unlock(&replicas_lock);
-            snprintf(why, wlen, "out of memory");
-            return -1;
-        }
-        snprintf(r->node, sizeof r->node, "%s", owner);
-        snprintf(r->name, sizeof r->name, "%s", name);
-        snprintf(r->key, sizeof r->key, "%s", key);
-        shm_path(r->path, sizeof r->path, cfg.prefix, name);
-        r->s = DN_INVALID;
-        r->used_ns = dn_mono_ns();
-        r->limit = rate_for(owner, name);               /* set by this service only */
-        dn_mutex_init(&r->m);
-        dn_cond_init(&r->c);
-        r->threads = 2;
-        r->next = replicas;
-        replicas = r;
-        if (dn_thread(replica_thread, r) != 0)
-            r->threads--;
-        if (dn_thread(replica_watch_thread, r) != 0)
-            r->threads--;
-        logmsg(0, "%s: replicating into %s", key, r->path);
+        dn_unlock(&replicas_lock);
+        snprintf(why, wlen, "out of memory");
+        return -1;
     }
     r->keep |= keep;
     r->used_ns = dn_mono_ns();
@@ -2133,6 +2219,7 @@ int main(int argc, char **argv)
         return 1;
     }
     scan_local();
+    adopt_leftovers();
     logmsg(0, "domain %s, SHMs in %s, data port %d, control 127.0.0.1:%d, discovery %s",
            cfg.domain, cfg.dir, cfg.data_port, cfg.control_port,
            cfg.multicast ? cfg.group : "off (listed peers)");
@@ -2165,7 +2252,8 @@ int main(int argc, char **argv)
     dn_shutdown(data_l);
     dn_close(data_l);
     {
-        /* replicas: their files stay (processes may map them), marked link down */
+        /* replicas a process maps stay, marked link down (a next service takes them
+         * over); on Linux the others are removed, so no open finds a dead replica */
         Replica *r;
         dn_lock(&replicas_lock);
         for (r = replicas; r; r = r->next) {
@@ -2173,6 +2261,10 @@ int main(int argc, char **argv)
             r->stop = 1;
             if (r->created)
                 set_kw_long(r, "NET_LINK", 0);
+#ifdef __linux__
+            if (r->created && !mapped_elsewhere(r->path))
+                unlink(r->path);
+#endif
             if (r->s != DN_INVALID)
                 dn_shutdown(r->s);
             dn_unlock(&r->m);

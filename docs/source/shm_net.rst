@@ -252,6 +252,12 @@ By hand, for a session (it keeps running after the terminal closes):
 From Python: ``daoNet.start(['--domain', 'myInstrument'])``. A second ``start`` refuses:
 one service answers on the control port.
 
+**Stopping and restarting**: the replicas that programs keep open stay, with
+``NET_LINK`` 0 and their last frame; a service started again takes them over in place,
+so those programs get frames again without reopening anything (a crashed service's
+replicas too). On Linux, a stopping service removes the replicas nobody has open, so
+that a later open does not find a dead one.
+
 **At boot, Linux (systemd, as the user)**: ``~/.config/systemd/user/daoShmNetd.service``:
 
 .. code-block:: ini

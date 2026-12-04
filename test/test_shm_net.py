@@ -27,6 +27,7 @@ A = {'node': 'nodeA', 'dir': f'/tmp/daonetTestA{os.getpid()}', 'port': BASE, 'co
 B = {'node': 'nodeB', 'dir': f'/tmp/daonetTestB{os.getpid()}', 'port': BASE + 10, 'control': BASE + 11,
      'prefix': 'B_'}
 DOMAIN = f'test{os.getpid()}'
+B_EXTRA = ['--idle', '3', '--rate', 'fastx=0', '--rate', 'nodeA:ten*=10']
 
 
 def _start(svc, peer, extra=()):
@@ -59,7 +60,7 @@ def services():
     for d in (A['dir'], B['dir']):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
-    procs = {'A': _start(A, B), 'B': _start(B, A, ['--idle', '3', '--rate', 'fastx=0', '--rate', 'nodeA:ten*=10'])}
+    procs = {'A': _start(A, B), 'B': _start(B, A, B_EXTRA)}
     os.environ['DAO_NET_CONTROL'] = str(B['control'])        # this process: "machine B"
     yield procs                                              # a test may restart one: stop what is there
     for proc in procs.values():
@@ -268,6 +269,35 @@ def test_nowhere_and_no_service_fail_fast(services):
         assert time.monotonic() - t0 < 0.5
     finally:
         os.environ['DAO_NET_CONTROL'] = str(B['control'])
+
+
+def test_a_restarted_service_takes_its_replicas_over(services):
+    src = _source('kept2', np.zeros(4, np.float32))
+    _wait_listed('kept2')
+    r = daoShm.shm('nodeA:kept2')                             # a program keeps it open
+    src.set_data(np.full(4, 1, np.float32))
+    assert _eventually(lambda: r.get_data()[0] == 1)
+    _stop(services['B'])                                      # the reader's service stops
+    path = r.image.name.decode()
+    assert os.path.exists(path)                               # mapped: kept, link down
+    assert _eventually(lambda: daoNet.keywords(r)['NET_LINK'] == 0, 2.0)
+    services['B'] = _start(B, A, B_EXTRA)                     # and starts again
+    src.set_data(np.full(4, 2, np.float32))
+    assert _eventually(lambda: r.get_data()[0] == 2, 8.0)     # the same open replica: frames again
+    assert daoNet.keywords(r)['NET_LINK'] == 1
+    assert np.array_equal(daoShm.shm('nodeA:kept2').get_data(), np.full(4, 2))   # a new open too
+
+
+def test_a_stopped_service_leaves_no_unused_replica(services):
+    _source('unused', np.zeros(4, np.float32))
+    _wait_listed('unused')
+    path = daoNet.want('unused')                              # replicated, nobody maps it
+    assert os.path.exists(path)
+    _stop(services['B'])
+    try:
+        assert not os.path.exists(path)                       # no dead replica for a later open
+    finally:
+        services['B'] = _start(B, A, B_EXTRA)
 
 
 # --- hostile input: what another machine sends is checked, never trusted -----------

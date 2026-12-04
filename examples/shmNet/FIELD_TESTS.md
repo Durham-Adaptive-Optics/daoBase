@@ -71,7 +71,8 @@ owner runs.
 | 5.1 Owner's service, cleanly | owner: `daoShmNet.py stop` | readers: `link DOWN` within ~4 s, last frame kept |
 | 5.2 Back | owner: `daoShmNet.py start` | readers: frames again within ~3 s, by themselves |
 | 5.3 Owner's service killed | owner: `pkill -9 daoShmNetd`, wait 10 s, start it | as 5.1 then 5.2 |
-| 5.4 Reader's service killed | reader1: `pkill -9 daoShmNetd`, then start it | `reader.py` there: no new frames, then frames again after its next open (restart `reader.py`); the owner and reader2 are not affected |
+| 5.4 Reader's service restarted | reader1: `daoShmNet.py stop`, wait 10 s, `daoShmNet.py start`; `reader.py` left running | `reader.py`: `link DOWN`, then frames again by itself within ~3 s of the start; the owner and reader2 are not affected |
+| 5.5 Reader's service killed | as 5.4 with `pkill -9 daoShmNetd` | the same |
 
 ## 6. The network fails
 
