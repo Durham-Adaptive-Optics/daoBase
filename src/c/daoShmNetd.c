@@ -1274,6 +1274,10 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
     r->created = 1;
     r->bytes = (size_t) meta->nelement * (size_t) meta->elsize;
     r->my_cnt = replica_counter(r);
+    /* the watch thread's semaphore, taken now, before any reader can open the replica:
+     * taken later (it drains it), the post of a write made right after the open was
+     * lost, and the write forwarded only at the watch's timeout (~300 ms) */
+    daoShmClaimSem(&r->img);
     for (i = 0; i < NET_KW_COUNT; i++) {
         k = &r->img.kw[meta->nbkw + i];
         memset(k, 0, sizeof *k);
@@ -1463,12 +1467,12 @@ static void *replica_watch_thread(void *arg)
     while (!r->stop && !stopping) {
         int created;
         dn_lock(&r->m);
+        if (!r->created)                                  /* woken when the replica is ready */
+            dn_cond_wait_ms(&r->c, &r->m, 50);
         created = r->created;
         dn_unlock(&r->m);
-        if (!created) {
-            dn_sleep_ms(50);
+        if (!created)
             continue;
-        }
         {
             /* a copy of the image, taken under the lock: a new shape replaces r->img, while
              * the old one stays open until the replica ends (retired) */
