@@ -12,6 +12,8 @@ services find each other, stream an SHM only while another machine uses it (the 
 frame, straight into a local replica with the same name), and send writes back to its
 owner. One-minute demo: `python examples/shmNet/demo.py`; details, options and measured
 performance: [`docs/source/shm_net.rst`](docs/source/shm_net.rst).
+To run `daoShmNetd` as a service (systemd, launchd, a Windows scheduled task):
+[daoShmNetd-service.md](daoShmNetd-service.md).
 
 ## 📖 Documentation
 
