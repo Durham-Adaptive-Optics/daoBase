@@ -478,7 +478,8 @@ Roadmap and status
      - done; next: pinning the stream threads (``daoNuma``), ``SO_BUSY_POLL``, an
        every-frame mode for recorders
    * - 8. Integration: install, docs, examples, tests
-     - done (``waf`` builds ``daoShmNetd`` and ``daoShmNet.py``); next: macOS and Windows
+     - done (``waf`` and ``pip install daobase`` build ``daoShmNetd`` and install
+       ``daoShmNet.py``); next: macOS and Windows
        runs, a CI job, ``daoServer`` reading the services' lists
    * - 9. Later: GPU SHMs (host copy), UDP for tiny SHMs, multicast for one big frame to
        many readers, RDMA

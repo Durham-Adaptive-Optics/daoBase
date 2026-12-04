@@ -184,12 +184,15 @@ def running(port=None):
 
 
 def service_executable():
-    """The daoShmNetd program: on the PATH, in $DAOROOT/bin, or next to this module's build."""
+    """The daoShmNetd program: on the PATH, in $DAOROOT/bin, in the bin/ of this Python's
+    environment (pip install daobase, venv not activated), or next to this module's build."""
+    import sysconfig
     exe = 'daoShmNetd.exe' if sys.platform == 'win32' else 'daoShmNetd'
     found = shutil.which(exe)
     if found:
         return found
     for base in (os.path.join(os.environ.get('DAOROOT', ''), 'bin'),
+                 sysconfig.get_path('scripts') or '',
                  os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'build', 'src')):
         path = os.path.join(base, exe)
         if os.path.isfile(path):

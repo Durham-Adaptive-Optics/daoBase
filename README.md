@@ -122,7 +122,8 @@ pip install .
 ```
 
 This builds `libdao` and the protobuf modules, and installs the Python modules,
-`libdao` and the Python apps `daoServer.py` and `daoShmSem.py`. The pip package
+`libdao`, the Python apps `daoServer.py`, `daoShmSem.py` and `daoShmNet.py`, and
+`daoShmNetd` (network SHMs; on Linux also `daoGpuShmd`). The pip package
 is named `daobase`, and you import it as `dao`. The C++ library, the headers
 and the other language bindings still need the waf install above. A SHM
 created by one install can be read by the other.

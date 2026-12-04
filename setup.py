@@ -21,7 +21,12 @@ from setuptools.dist import Distribution
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROTOS = ['daoCommand.proto', 'daoLogging.proto', 'daoEvent.proto', 'daoFileServer.proto']
-GPU_DAEMON_DIR = os.path.join('build-pip', 'bin')      # relative: data_files wants it so
+BIN_DIR = os.path.join('build-pip', 'bin')             # relative: data_files wants it so
+EXE = '.exe' if platform.system() == 'Windows' else ''
+# the programs installed in the bin/ (Scripts\ on Windows) of the environment: the network
+# SHM service everywhere; on Linux also the daemon of the GPU SHMs
+PROGRAMS = ['daoShmNetd' + EXE] + (['daoGpuShmd'] if platform.system() == 'Linux' else [])
+LIBDAO_SOURCES = ['dao.c', 'daoGpu.c', 'daoNetClient.c']   # + the thread layer of the system
 
 
 def version():
@@ -51,8 +56,9 @@ def protobuf_version():
 
 
 class build_dao(Command):
-    """compiles libdao and generates the *_pb2.py into the build folder"""
-    description = 'build libdao and the protobuf modules'
+    """compiles libdao and daoShmNetd (and daoGpuShmd on Linux), and generates the
+    *_pb2.py into the build folder"""
+    description = 'build libdao, its programs and the protobuf modules'
     user_options = []
 
     def initialize_options(self):
@@ -80,10 +86,10 @@ class build_dao(Command):
     def build_libdao(self):
         system = platform.system()
         if system == 'Linux':
-            sources, name = ['dao.c', 'daoGpu.c', 'daoThreadPosix.c'], 'libdao.so'
+            sources, name = LIBDAO_SOURCES + ['daoThreadPosix.c'], 'libdao.so'
             flags, libs = ['-shared', '-fPIC', f'-Wl,-soname,{name}'], ['-ldl', '-lpthread', '-lrt']
         elif system == 'Darwin':
-            sources, name = ['dao.c', 'daoGpu.c', 'daoThreadPosix.c'], 'libdao.dylib'
+            sources, name = LIBDAO_SOURCES + ['daoThreadPosix.c'], 'libdao.dylib'
             flags, libs = ['-dynamiclib', '-fPIC', f'-Wl,-install_name,@loader_path/{name}'], ['-ldl']
         elif system == 'Windows':
             return self.build_libdao_msvc()
@@ -102,12 +108,18 @@ class build_dao(Command):
             + ['-o', os.path.join(out_dir, name)] + libs + shlex.split(os.environ.get('LDFLAGS', ''))
         self.announce(' '.join(cmd), level=2)
         subprocess.check_call(cmd)
+        os.makedirs(BIN_DIR, exist_ok=True)
+        # the network SHM service, with the sources of libdao in it rather than linked to
+        # the libdao of site-packages: the program of bin/ needs no library path
+        cmd = cc + cflags + [os.path.join(HERE, 'src', 'c', s) for s in ['daoShmNetd.c'] + sources] \
+            + ['-o', os.path.join(BIN_DIR, 'daoShmNetd')] + libs + shlex.split(os.environ.get('LDFLAGS', ''))
+        self.announce(' '.join(cmd), level=2)
+        subprocess.check_call(cmd)
         if system == 'Linux':
             # the daemon that keeps the GPU SHM payloads alive, which libdao starts on
-            # demand (no CUDA dependency); installed in the bin/ of the environment
-            os.makedirs(GPU_DAEMON_DIR, exist_ok=True)
+            # demand (no CUDA dependency)
             cmd = cc + ['-O2', '-Wall', '-Wextra', '-I' + os.path.join(HERE, 'include'),
-                        os.path.join(HERE, 'src', 'c', 'daoGpuShmd.c'), '-o', os.path.join(GPU_DAEMON_DIR, 'daoGpuShmd')]
+                        os.path.join(HERE, 'src', 'c', 'daoGpuShmd.c'), '-o', os.path.join(BIN_DIR, 'daoGpuShmd')]
             self.announce(' '.join(cmd), level=2)
             subprocess.check_call(cmd)
 
@@ -117,10 +129,11 @@ class build_dao(Command):
         sources and libraries as the Windows build of waf; no GPU SHMs, no daoGpuShmd."""
         from distutils.ccompiler import new_compiler    # setuptools' own distutils
         compiler = new_compiler()
-        sources = [os.path.join(HERE, 'src', 'c', s) for s in ('dao.c', 'daoGpu.c', 'daoThreadWin32.c')]
-        objects = compiler.compile(sources, output_dir=self.build_temp,
-                                   include_dirs=[os.path.join(HERE, 'include')],
-                                   macros=[('_CRT_SECURE_NO_WARNINGS', None)])
+        sources = [os.path.join(HERE, 'src', 'c', s) for s in LIBDAO_SOURCES + ['daoThreadWin32.c']]
+        options = dict(output_dir=self.build_temp, include_dirs=[os.path.join(HERE, 'include')],
+                       macros=[('_CRT_SECURE_NO_WARNINGS', None)])
+        objects = compiler.compile(sources, **options)
+        libraries = ['advapi32', 'winmm', 'ws2_32']
         out_dir = os.path.join(self.build_lib, 'daobase')
         os.makedirs(out_dir, exist_ok=True)
         # linked as a C extension is (SHARED_OBJECT, which gives /DLL: link_shared_lib
@@ -128,7 +141,12 @@ class build_dao(Command):
         # import library (dao.lib, dao.exp) in build_temp, not in the package; the
         # functions are exported by the DLL_EXPORT of dao.h.
         compiler.link(compiler.SHARED_OBJECT, objects, 'dao.dll', output_dir=out_dir,
-                      libraries=['advapi32', 'winmm'], export_symbols=[])
+                      libraries=libraries, export_symbols=[])
+        # the network SHM service, with the objects of dao.dll in it (as on Linux, macOS)
+        netd = compiler.compile([os.path.join(HERE, 'src', 'c', 'daoShmNetd.c')],
+                                extra_postargs=['/std:c11'], **options)
+        os.makedirs(BIN_DIR, exist_ok=True)
+        compiler.link_executable(netd + objects, 'daoShmNetd', output_dir=BIN_DIR, libraries=libraries)
 
 
 class build_with_dao(build):
@@ -159,8 +177,10 @@ setup(
     package_dir={'': 'src/python', 'daobase': 'src/python/daobase'},
     py_modules=modules,
     packages=['daobase'],
-    scripts=['apps/daoShmSem.py', 'apps/daoServer.py'],
-    data_files=[('bin', [os.path.join(GPU_DAEMON_DIR, 'daoGpuShmd')])] if platform.system() == 'Linux' else [],
+    scripts=['apps/daoShmSem.py', 'apps/daoServer.py', 'apps/daoShmNet.py'],
+    # where the scripts go: bin/, or Scripts\ on Windows (on the PATH of the activated venv)
+    data_files=[('Scripts' if platform.system() == 'Windows' else 'bin',
+                 [os.path.join(BIN_DIR, p) for p in PROGRAMS])],
     # protobuf: the *_pb2.py need a runtime of the version of the protoc that made them
     install_requires=['numpy', 'pyzmq', 'redis', 'pyyaml', 'python-statemachine',
                       f'protobuf>={protobuf_version()},<{int(protobuf_version().split(".")[0]) + 1}'],
