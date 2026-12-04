@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77", "grpcio-tools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "daobase"
+description = "DAO (Durham Adaptive Optics) core: shared memory, commands, events and logging (import dao)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+dynamic = ["version", "dependencies"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+
+[project.urls]
+Homepage = "https://github.com/Durham-Adaptive-Optics/daoBase"
+Documentation = "https://daobase.readthedocs.io/en/latest/"

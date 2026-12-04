@@ -11,6 +11,9 @@ waf3-*-*/
 docs/build
 
 build/
+# pip install (setup.py)
+build-pip/
+*.egg-info/
 
 src/python/__pycache__
 build_tools/__pycache__

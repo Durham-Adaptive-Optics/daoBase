@@ -4,6 +4,7 @@
 Read/Write access to SHM. Tjhe old interface is still available as shmOld object if needed
 '''
 import os, sys, struct
+import tempfile
 import numpy as np
 # import astropy.io.fits as pf
 import time
@@ -21,8 +22,20 @@ import weakref
 import daoLog
 # Load the shared library
 
-logFile = "/tmp/daolog.txt"
-if sys.platform == "linux" or sys.platform == "linux2":
+# Windows has no /tmp: its temporary folder (a waf install sets daolog.txt below)
+logFile = os.path.join(tempfile.gettempdir(), "daolog.txt") if sys.platform == "win32" else "/tmp/daolog.txt"
+# pip install daobase: the libdao of that install, next to this file (daobase/)
+_pipLib = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'daobase',
+                       {'darwin': 'libdao.dylib', 'win32': 'dao.dll'}.get(sys.platform, 'libdao.so'))
+if os.path.isfile(_pipLib):
+    daoLib = ctypes.WinDLL(_pipLib) if sys.platform == "win32" else ctypes.CDLL(_pipLib)
+    # libdao starts daoGpuShmd (GPU SHMs) from PATH: add the bin/ of this
+    # environment, where pip put it, for a python run without activating it
+    import sysconfig
+    _pipBin = sysconfig.get_path('scripts')
+    if _pipBin and _pipBin not in os.environ.get('PATH', '').split(os.pathsep):
+        os.environ['PATH'] = os.environ.get('PATH', '') + os.pathsep + _pipBin
+elif sys.platform == "linux" or sys.platform == "linux2":
     daoLib = ctypes.CDLL('libdao.so')
 elif sys.platform == "darwin":
     daoroot = os.getenv('DAOROOT')

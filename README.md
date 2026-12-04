@@ -100,6 +100,53 @@ non-root sudo user. It's there for anyone changing `install.sh` itself, to
 check it still works end to end before it reaches a real machine — not
 something you need as a regular user.
 
+## Python only: `pip install`
+
+For the Python API alone (`import dao`), in any Python environment (a venv,
+without conda or `DAOROOT`). Step-by-step instructions for each system,
+including Windows from a new installation, are in
+[pip-install.md](pip-install.md). From the repo root:
+
+```bash
+pip install .
+```
+
+This builds `libdao` and the protobuf modules, and installs the Python modules,
+`libdao` and the Python apps `daoServer.py` and `daoShmSem.py`. The pip package
+is named `daobase`, and you import it as `dao`. The C++ library, the headers
+and the other language bindings still need the waf install above. A SHM
+created by one install can be read by the other.
+
+It works on Linux, macOS and Windows, and needs a C compiler:
+
+| | Compiler | GPU SHMs |
+|---|---|---|
+| Linux | `cc`, from the `gcc` or `build-essential` package | when `cuda.h` is found at build time; `daoGpuShmd` is installed too |
+| macOS | `cc`, from the Xcode command-line tools (`xcode-select --install`) | no |
+| Windows | MSVC, from the "Build Tools for Visual Studio" | no |
+
+To check an install, run `python test/pip/run.py` (see
+[`test/pip/`](test/pip/README.md)).
+
+**A terminal uses either a waf install or a pip environment, never both.** The
+waf environment (`DAOROOT`, `PYTHONPATH`, `LD_LIBRARY_PATH`, often set in
+`~/.bashrc`) takes priority over the pip environment, and nothing tells you so.
+Before you use a pip environment in such a terminal, run:
+
+```bash
+unset PYTHONPATH LD_LIBRARY_PATH DAOROOT
+```
+
+To see which `dao` a Python environment uses, run:
+
+```bash
+python -m daobase
+```
+
+It prints the `dao.py` and `libdao` in use, and the `daoGpuShmd` that `libdao`
+would start. It warns if anything shadows the pip install, and exits with
+status 1 if it finds a problem.
+
 ## Manual install (step by step)
 
 The installer above automates everything below; this is kept as a reference
