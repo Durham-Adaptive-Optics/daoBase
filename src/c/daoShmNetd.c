@@ -1240,8 +1240,37 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
     for (i = 0; i < 3; i++)
         size[i] = meta->size[i];
     memset(&r->img, 0, sizeof r->img);
+#ifdef _WIN32
+    /* a mapped file can be neither replaced nor truncated: made again in place */
     if (daoShmCreate(&r->img, r->path, meta->naxis, size, meta->atype, 1, nbkw) != DAO_SUCCESS)
         return -1;
+#else
+    {
+        /* made aside, then renamed over the path: daoShmCreate truncates the file in
+         * place (O_TRUNC), which raises SIGBUS in every process mapping it, or opening
+         * it meanwhile. A reader sees the old file or the new one, complete; its old
+         * mapping stays valid (daoShmIsStale: another inode). ".tmp" after the name
+         * keeps the semaphores' names (made of what is before the first dot) and stays
+         * out of the catalog (*.im.shm). */
+        char tmp[sizeof r->img.name];
+        size_t len = strlen(r->path);
+        if (len + sizeof ".tmp" > sizeof tmp)
+            return -1;
+        memcpy(tmp, r->path, len);
+        memcpy(tmp + len, ".tmp", sizeof ".tmp");
+        unlink(tmp);
+        if (daoShmCreate(&r->img, tmp, meta->naxis, size, meta->atype, 1, nbkw) != DAO_SUCCESS)
+            return -1;
+        memcpy(r->img.name, r->path, len + 1);                  /* the path, not the side file */
+        memcpy(r->img.md[0].name, r->path, len + 1);
+        if (rename(tmp, r->path) != 0) {
+            logmsg(0, "%s: cannot rename %s over it: %s", r->path, tmp, strerror(errno));
+            daoShmClose(&r->img);
+            unlink(tmp);
+            return -1;
+        }
+    }
+#endif
     r->created = 1;
     r->bytes = (size_t) meta->nelement * (size_t) meta->elsize;
     r->my_cnt = replica_counter(r);

@@ -150,7 +150,10 @@ def test_a_fast_writer_skips_frames_never_tears_them(services):
     r = daoShm.shm('nodeA:fast')
     for k in range(1, 400):                                   # as fast as it goes
         src.set_data(np.full(n, k, np.float32))
-    assert _eventually(lambda: r.get_data()[0] == 399, 5.0)
+    # the last frame published (not just its first bytes in: a frame is received in place,
+    # and published, counter + 1, once whole; as locally, a read during a write tears)
+    assert _eventually(lambda: daoNet.keywords(r)['NET_SRC_CNT'] == src.get_counter(), 5.0)
+    assert r.get_data()[0] == 399
     for _ in range(50):                                       # every frame read is whole
         v = r.get_data()
         assert v.min() == v.max()
