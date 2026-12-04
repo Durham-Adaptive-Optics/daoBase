@@ -50,6 +50,10 @@ cc reader.c -o reader -I$DAOROOT/include -L$DAOROOT/lib -ldao -Wl,-rpath,$DAOROO
 ./reader /tmp/netDemo.im.shm
 ```
 
+A replica receives at most 25 frames a second by default (a smooth display). The
+reading machine's service sets it: `daoShmNet.py start --rate 0` for every frame, as
+a control loop needs, or `--rate netDemo=0` for that SHM only.
+
 `reader.py` prints the frames per second, their age (the write there to ready here:
 it needs the two machines' clocks in sync, NTP or better PTP), the frames skipped
 (a reader slower than the writer always gets the newest) and the link.
@@ -69,3 +73,4 @@ If `daoShmNet.py ls` shows nothing of the other machine:
 | `writer.py` | the owner: an image written at a rate, and a command SHM |
 | `reader.py` | any other machine: the image opened by name, a command sent back |
 | `reader.c` | the same from C: `daoShmOpen` + `daoShmWaitSemTimeout`, nothing else |
+| `FIELD_TESTS.md` | the tests to run on real machines: cables, reboots, other systems |

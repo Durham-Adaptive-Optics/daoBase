@@ -12,6 +12,7 @@ import os
 import random
 import shutil
 import socket
+import struct
 import subprocess
 import time
 
@@ -58,7 +59,7 @@ def services():
     for d in (A['dir'], B['dir']):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
-    procs = {'A': _start(A, B), 'B': _start(B, A, ['--idle', '3'])}
+    procs = {'A': _start(A, B), 'B': _start(B, A, ['--idle', '3', '--rate', 'fastx=0', '--rate', 'nodeA:ten*=10'])}
     os.environ['DAO_NET_CONTROL'] = str(B['control'])        # this process: "machine B"
     yield procs                                              # a test may restart one: stop what is there
     for proc in procs.values():
@@ -212,6 +213,50 @@ def test_an_unused_replica_is_dropped_a_kept_one_not(services):
     assert not os.path.exists(kept)
 
 
+def _write_for(src, seconds, hz):
+    """Write the source at hz for seconds (values 1, 2, ...); the last value written."""
+    k, t0 = 0, time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        k += 1
+        src.set_data(np.full(src.get_data().shape, k, np.float32))
+        time.sleep(1.0 / hz)
+    return k
+
+
+def _replica(key):
+    return next(r for r in daoNet.status()['replicas'] if r['shm'] == key)
+
+
+def test_a_replica_receives_25_frames_a_second_by_default(services):
+    src = _source('slow', np.zeros(64, np.float32))
+    _wait_listed('slow')
+    r = daoShm.shm('nodeA:slow')
+    c0 = r.get_counter()
+    last = _write_for(src, 2.0, 200)                          # 200 Hz on the owner
+    got = r.get_counter() - c0
+    assert 30 <= got <= 60, got                               # 25 Hz: ~50 in 2 s
+    assert _replica('nodeA:slow')['limit_hz'] == 25
+    assert _eventually(lambda: r.get_data()[0] == last, 1.0)  # the last frame always arrives
+    assert daoNet.keywords(r)['NET_DROPPED'] > 0              # the frames in between: skipped
+
+
+def test_the_service_sets_a_rate_per_shm(services):
+    """B runs with --rate fastx=0 --rate nodeA:ten*=10 (the fixture)."""
+    fast = _source('fastx', np.zeros(64, np.float32))
+    ten = _source('tenHz', np.zeros(64, np.float32))
+    _wait_listed('fastx')
+    _wait_listed('tenHz')
+    rf, rt = daoShm.shm('nodeA:fastx'), daoShm.shm('nodeA:tenHz')   # plain opens: no rate asked
+    assert _replica('nodeA:fastx')['limit_hz'] == 0
+    assert _replica('nodeA:tenHz')['limit_hz'] == 10
+    c0 = rf.get_counter()
+    _write_for(fast, 1.0, 200)
+    assert rf.get_counter() - c0 > 120, rf.get_counter() - c0          # every frame
+    c0 = rt.get_counter()
+    _write_for(ten, 2.0, 200)
+    assert 12 <= rt.get_counter() - c0 <= 26, rt.get_counter() - c0    # ~10 Hz
+
+
 def test_nowhere_and_no_service_fail_fast(services):
     with pytest.raises(FileNotFoundError):
         daoShm.shm('/tmp/noSuchShmAnywhere.im.shm')
@@ -223,6 +268,131 @@ def test_nowhere_and_no_service_fail_fast(services):
         assert time.monotonic() - t0 < 0.5
     finally:
         os.environ['DAO_NET_CONTROL'] = str(B['control'])
+
+
+# --- hostile input: what another machine sends is checked, never trusted -----------
+HEADER = struct.Struct('<IHHIIQQqQ2Q')                          # DaoNetHeader, 64 bytes
+META = struct.Struct('<256sBBH3IQQ')                             # DaoNetMeta, 288 bytes
+MAGIC, VERSION = 0x54454E44, 1
+
+
+def _header(kind, size, cnt=0):
+    return HEADER.pack(MAGIC, VERSION, kind, 0, 0, cnt, 0, 0, size, 0, 0)
+
+
+def _send_quietly(port, data, wait=0.2):
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as c:
+            c.sendall(data)
+            time.sleep(wait)
+    except OSError:
+        pass                                                  # closed on us: what we want
+
+
+def _alive_and_working(name):
+    assert daoNet.running(A['control']) and daoNet.running(B['control'])
+    src = _source(name, np.zeros(4, np.float32))
+    _wait_listed(name)
+    r = daoShm.shm(daoNet.want(f'nodeA:{name}'))
+    src.set_data(np.full(4, 3, np.float32))
+    assert _eventually(lambda: r.get_data()[0] == 3)
+
+
+def test_garbage_on_the_data_port_is_refused(services):
+    _source('target', np.zeros(16, np.float32))
+    _wait_listed('target')
+    port = A['port']
+    _send_quietly(port, os.urandom(4096))                     # noise
+    _send_quietly(port, b'X' * 100000)                        # a line without end
+    _send_quietly(port, b'SUBSCRIBE noSuchShm nodeX\n')
+    sub = b'SUBSCRIBE target nodeX rate=nan\n'                # then broken messages
+    _send_quietly(port, sub + b'\0' * 64)                     # bad magic
+    _send_quietly(port, sub + _header(4, 1 << 40))           # a WRITE of 1 TB
+    _send_quietly(port, sub + _header(4, 8) + b'12345678')    # a WRITE of the wrong size
+    _send_quietly(port, sub + _header(3, 1000) + os.urandom(1000))   # a heartbeat with payload
+    many = []
+    try:                                                      # more connections than allowed
+        for _ in range(600):
+            many.append(socket.create_connection(('127.0.0.1', port), timeout=2))
+    except OSError:
+        pass
+    finally:
+        for c in many:
+            c.close()
+    time.sleep(0.5)
+    _alive_and_working('afterGarbage')
+
+
+def _fake_owner(answers):
+    """A data port answering CATALOG with answers['catalog'] (lines) and SUBSCRIBE with
+    answers['stream'] (bytes, after OK); its port."""
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(16)
+    srv.settimeout(0.5)
+    stop = []
+
+    def serve():
+        while not stop:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            with c:
+                c.settimeout(2)
+                try:
+                    line = c.makefile('rb').readline()
+                    if line.startswith(b'CATALOG'):
+                        c.sendall(answers['catalog'])
+                    elif line.startswith(b'SUBSCRIBE'):
+                        c.sendall(b'OK\n' + answers['stream'])
+                        time.sleep(0.5)
+                except OSError:
+                    pass
+        srv.close()
+
+    import threading
+    threading.Thread(target=serve, daemon=True).start()
+    return srv.getsockname()[1], stop
+
+
+def _announce(node, port):
+    """A beacon to B, as a machine of the domain would send it."""
+    msg = f'DAONET 1 domain={DOMAIN} node={node} port={port} catalog=1'.encode()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        u.sendto(msg, ('127.0.0.1', B['port'] + 5))
+
+
+def test_a_lying_owner_cannot_make_a_replica_overflow(services):
+    def meta(nelement, sizes=(4, 1, 1), naxis=1, atype=9, elsize=4):
+        return _header(1, META.size) + META.pack(b'bad', naxis, atype, 0, *sizes, nelement, elsize)
+    cases = {
+        'more': meta(1 << 20),                                # nelement > the shape: an overflow
+        'huge': meta(1 << 40, sizes=(1 << 20, 1 << 20, 1)) ,  # beyond any memory
+        'type': meta(4, atype=99, elsize=0),                  # an unknown type
+        'axes': meta(4, naxis=7),
+        'zero': meta(0, sizes=(0, 1, 1)),
+        'frame': meta(4) + _header(2, 1 << 20) + b'\0' * 4096,  # a frame larger than the SHM
+    }
+    for i, (case, stream) in enumerate(cases.items()):
+        catalog = f'NODE evil{i} 1 {DOMAIN}\nSHM bad 1 4 1 1 9 0 1 0\nEND\n'.encode()
+        port, stop = _fake_owner({'catalog': catalog, 'stream': stream})
+        try:
+            _announce(f'evil{i}', port)
+            assert _eventually(lambda: any(x['node'] == f'evil{i}' for x in daoNet.ls()), 5.0), case
+            with pytest.raises(daoNet.ServiceError):
+                daoNet.want(f'evil{i}:bad', timeout=1.5)
+        finally:
+            stop.append(1)
+        assert daoNet.running(B['control']), case
+    big = f'NODE evilList 1 {DOMAIN}\n'.encode() + b'SHM x 1 1 1 1 9 0 1 0\n' * 150000 + b'END\n'
+    port, stop = _fake_owner({'catalog': big, 'stream': b''})  # a catalog without end: capped
+    try:
+        _announce('evilList', port)
+        time.sleep(3)
+    finally:
+        stop.append(1)
+    _alive_and_working('afterLiar')
 
 
 def _free_port():

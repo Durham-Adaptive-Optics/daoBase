@@ -40,6 +40,9 @@ extern "C" {
 #define DAO_NET_BEACON_PORT    7711            /**< UDP: discovery                                   */
 #define DAO_NET_BEACON_GROUP   "239.255.77.10" /**< UDP multicast group of the discovery            */
 #define DAO_NET_RESOLVE_MS     5000            /**< how long an open waits for a remote SHM         */
+#define DAO_NET_DEFAULT_RATE   25.0            /**< Hz: the frames a replica receives at most, by
+                                                    default (a smooth display); 0: every frame       */
+#define DAO_NET_MAX_RATE       1e6             /**< Hz: a rate asked above this is "every frame"    */
 
 /* environment */
 #define DAO_NET_ENV_ENABLE     "DAO_NET"            /**< "0": libdao never asks the service      */
@@ -76,7 +79,9 @@ DAO_NET_EXPORT int daoNetResolve(const char *name, char *path, size_t len, int t
 /* Data port, TCP: the client sends one text line, then                         */
 /*   "CATALOG\n"                -> lines "SHM <name> <naxis> <s0> <s1> <s2> <atype>  */
 /*                                 <nbkw> <fifo> <gpu>\n", then "END\n"; closed    */
-/*   "SUBSCRIBE <name> <node>\n"-> "OK\n" (or "ERR <why>\n"), then binary messages  */
+/*   "SUBSCRIBE <name> <node> [rate=<Hz>]\n" -> "OK\n" (or "ERR <why>\n"), then    */
+/*                                 binary messages (rate: at most so many FRAMEs  */
+/*                                 a second, the newest each time; 0 or absent: all) */
 /*                                 both ways: DAO_NET_META, then DAO_NET_FRAMEs  */
 /*                                 down; DAO_NET_WRITEs up; HEARTBEATs both ways   */
 /* Every binary message is a DaoNetHeader followed by `size` bytes of payload;   */

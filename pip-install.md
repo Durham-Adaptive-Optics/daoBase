@@ -17,9 +17,6 @@ on Linux (x86_64 and arm64), macOS and Windows.
 A SHM created by a pip install can be read by a waf install, and the other way
 around.
 
-> Until the `pip-install` branch is merged, replace `@main` with
-> `@pip-install` in the commands below.
-
 ## 1. Prerequisites
 
 pip builds `libdao` from its C sources, so you need a C compiler, plus git and
@@ -234,6 +231,11 @@ python -c "import dao; print(dao.shm('rtc1:dm1Cmd').get_data())"   # the SHM dm1
 
 - `daoShmNetd` of the pip install has libdao built in: it needs nothing beyond
   the system's C library.
+- A copy receives at most 25 frames a second by default (a smooth display). The
+  service sets it: `daoShmNet.py start --rate 0` for every frame (a machine running
+  control loops), or `--rate NAME=HZ` for one SHM.
+- Run the service as the user who runs the dao programs, not as root: the copies
+  belong to that user.
 - A service of a pip install and one of a waf install work together.
 - The machines need TCP 7710 and UDP 7711 open between them.
 - `python -m daobase` shows which `daoShmNetd` would start, and whether one runs.

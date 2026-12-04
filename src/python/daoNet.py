@@ -105,7 +105,7 @@ class Client:
             elif f[0] == 'REPLICA' and len(f) >= 9:
                 st['replicas'].append({'shm': f[1], 'path': f[2], 'link': f[3], 'frames': int(f[4]),
                                        'dropped': int(f[5]), 'rate_hz': float(f[6]), 'age_us': int(f[7]),
-                                       'mode': f[8]})
+                                       'mode': f[8], 'limit_hz': float(f[9]) if len(f) >= 10 else 0.0})
             elif f[0] == 'SOURCE' and len(f) >= 4:
                 st['sources'].append({'shm': f[1], 'readers': int(f[2]), 'counter': int(f[3])})
         return st
@@ -113,7 +113,8 @@ class Client:
     def want(self, name, keep=False, timeout=5.0):
         """The local path of `name` (a path, a bare name, or 'node:name'), replicated
         here from its machine (or this machine's own SHM). keep: replicated even
-        when nobody uses it, until release()."""
+        when nobody uses it, until release(). Its frame rate is the service's
+        (daoShmNetd --rate)."""
         ms = int(timeout * 1000)
         return self._one(f"{'KEEP' if keep else 'WANT'} {name} {ms}", timeout + 3.0)
 

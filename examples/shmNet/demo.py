@@ -90,13 +90,15 @@ def main():
                 continue
             frames += 1
             ages.append(daoNet.keywords(wfs)['NET_AGE_US'])
-            if frames % 50 == 0:
+            if frames % 10 == 0:
                 y, x = np.unravel_index(np.argmax(img), img.shape)
                 kw = daoNet.keywords(wfs)
                 print(f"   frame {frames:3d}: spot at ({x:3d}, {y:3d})   age {kw['NET_AGE_US']:5d} us   "
                       f"link {'up' if kw['NET_LINK'] else 'DOWN'}   from {kw['NET_REPLICA']}")
         print(f"read {frames} frames in 2 s, each woken by its semaphore; "
               f"age median {np.median(ages):.0f} us (write on camera -> ready on display)")
+        print("   (camera writes 100 Hz; a replica receives at most 25 frames a second by default,\n"
+              "    a smooth display; the service sets it: daoShmNetd --rate HZ, --rate NAME=HZ)")
 
         # --- a write from "display" reaches "camera" ------------------------------------
         cmd = daoShm.shm('camera:wfsCommand')
@@ -107,7 +109,7 @@ def main():
         print('\nthe display service (daoShmNet.py status):')
         for r in daoNet.status()['replicas']:
             print(f"   {r['shm']:20s} link {r['link']:4s} frames {r['frames']:5d}  skipped {r['dropped']:3d}  "
-                  f"{r['rate_hz']:6.1f} Hz")
+                  f"{r['rate_hz']:6.1f} Hz  (limit {r['limit_hz']:g} Hz)")
     finally:
         stop.set()
         time.sleep(0.1)

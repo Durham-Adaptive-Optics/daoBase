@@ -59,7 +59,7 @@ def start(svc, peer, extra=()):
     args = [daoNet.service_executable(), '--name', svc['node'], '--domain', f'bench{os.getpid()}',
             '--dir', svc['dir'], '--port', str(svc['port']), '--control-port', str(svc['control']),
             '--beacon-port', str(svc['port'] + 5), '--no-multicast', '--peer', f"127.0.0.1:{peer['port']}",
-            '--idle', '0']
+            '--idle', '0', '--rate', '0']             # every frame: the maximum rates are measured
     if svc.get('prefix'):
         args += ['--replica-prefix', svc['prefix']]
     args += list(extra)

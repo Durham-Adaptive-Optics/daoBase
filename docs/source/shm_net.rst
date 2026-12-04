@@ -106,6 +106,27 @@ Its keywords say how fresh it is (``daoNet.keywords(shm)`` in Python):
 
 The source's own keywords follow it too.
 
+Frame rate
+^^^^^^^^^^
+
+A replica receives **at most 25 frames a second by default**: a display stays smooth,
+and a 1 kHz camera watched from another machine costs 2.5 % of its bandwidth. The owner
+sends the newest frame each time, so the last frame written always arrives (at most
+1/25 s late); the frames in between are skipped and counted in ``NET_DROPPED``.
+
+**The service of the reading machine sets the rate**; programs change nothing:
+
+.. code-block:: bash
+
+   daoShmNet.py start                          # 25 Hz: a display machine
+   daoShmNet.py start --rate 0                 # every frame: a machine running control loops
+   daoShmNet.py start --rate 25 --rate wfsImage=0 --rate 'rtc1:dm*=100'
+
+``--rate NAME=HZ`` sets one SHM's rate (repeatable): ``NAME``, ``machine:NAME``, or a
+prefix ending with ``*`` (quote it in a shell). The first that matches wins, else
+``--rate HZ``. ``daoShmNet.py status`` shows each replica's limit (``LIMIT HZ``, ``all``
+for 0) and the rate it receives.
+
 Writing
 ^^^^^^^
 
@@ -184,6 +205,12 @@ The service
    * - ``--idle SECONDS``
      - 30
      - drop a replica no process maps for so long (0: never; Linux)
+   * - ``--rate HZ``
+     - 25
+     - the frames a second a replica here receives (0: every frame; see `Frame rate`_)
+   * - ``--rate NAME=HZ``
+     -
+     - the same for one SHM (``wfsImage=0``, ``rtc1:dm*=100``; repeatable)
    * - ``--spin``
      -
      - low latency: the streams poll instead of sleeping (see `Performance`_)
@@ -206,14 +233,32 @@ Environment of the programs: ``DAO_NET=0`` (never ask the service),
 **Firewalls**: TCP 7710 and UDP 7711 open between the machines. The control port is
 bound to 127.0.0.1: only local programs reach it.
 
-**At boot**: run it as a service of the user that owns the SHMs, e.g. with systemd
-(``~/.config/systemd/user/daoShmNetd.service``, then ``systemctl --user enable --now
-daoShmNetd``):
+Starting the service
+^^^^^^^^^^^^^^^^^^^^
+
+**One service per machine, run by the user who runs the dao programs.** It reads and
+writes the SHMs of that user (``/tmp/*.im.shm``, created readable by their owner only),
+and creates the replicas as that user: other users cannot open them. Do not run it as
+root: the replicas would belong to root.
+
+By hand, for a session (it keeps running after the terminal closes):
+
+.. code-block:: bash
+
+   daoShmNet.py start [options]      # in the background; log: /tmp/daoShmNetd-7709.log
+   daoShmNet.py ping                 # running?
+   daoShmNet.py stop
+
+From Python: ``daoNet.start(['--domain', 'myInstrument'])``. A second ``start`` refuses:
+one service answers on the control port.
+
+**At boot, Linux (systemd, as the user)**: ``~/.config/systemd/user/daoShmNetd.service``:
 
 .. code-block:: ini
 
    [Unit]
    Description=dao network SHMs
+   After=network-online.target
 
    [Service]
    ExecStart=/path/to/DAOROOT/bin/daoShmNetd --domain myInstrument
@@ -222,8 +267,47 @@ daoShmNetd``):
    [Install]
    WantedBy=default.target
 
-On macOS, a launchd agent; on Windows, a scheduled task at log-on (or ``daoShmNet.py
-start``).
+.. code-block:: bash
+
+   systemctl --user daemon-reload
+   systemctl --user enable --now daoShmNetd
+   sudo loginctl enable-linger $USER     # started at boot, before anyone logs in
+   journalctl --user -u daoShmNetd       # its log
+
+**At log-in, macOS (launchd)**: ``~/Library/LaunchAgents/org.dao.shmnetd.plist``, then
+``launchctl load ~/Library/LaunchAgents/org.dao.shmnetd.plist``:
+
+.. code-block:: xml
+
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>Label</key><string>org.dao.shmnetd</string>
+     <key>ProgramArguments</key><array>
+       <string>/path/to/DAOROOT/bin/daoShmNetd</string>
+       <string>--domain</string><string>myInstrument</string>
+     </array>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardErrorPath</key><string>/tmp/daoShmNetd.log</string>
+   </dict></plist>
+
+**At log-on, Windows**: a scheduled task of the user:
+
+.. code-block:: powershell
+
+   schtasks /Create /SC ONLOGON /TN daoShmNetd /TR "C:\path\to\daoShmNetd.exe --domain myInstrument"
+
+**Two users on one machine**, each with their own SHMs: each runs a service with its
+own ports and replica prefix, and its programs point at it:
+
+.. code-block:: bash
+
+   daoShmNet.py start --port 7720 --control-port 7719 --beacon-port 7721 --replica-prefix alice_
+   export DAO_NET_CONTROL=7719       # in that user's environment
+
+(The machines that read from that user use ``--beacon-port 7721`` too, or ``--peer
+host:7720``.)
 
 
 How it works
@@ -402,7 +486,15 @@ Limits
 * **One writer per SHM**, the rule of dao SHMs across machines too.
 * **Trusted network**: no authentication or encryption. Restrict with ``--allow``,
   ``--bind`` / ``--iface`` and the firewall; ``--read-only`` for machines that must not
-  write.
+  write. What comes from the network is checked all the same, so that a faulty or
+  hostile machine cannot corrupt a service's memory: an SHM description must be
+  consistent (known type, 1 to 3 axes, its element count the product of its sizes, at
+  most 4 GiB) and every frame exactly its size, else the link is dropped; a peer's list
+  is capped at 100 000 SHMs, the data port at 512 connections at once, and every line
+  and message read has a bounded size. ``test/test_shm_net.py`` sends such input
+  (``test_garbage_on_the_data_port_is_refused``,
+  ``test_a_lying_owner_cannot_make_a_replica_overflow``); run it with a ``daoShmNetd``
+  built with ``-fsanitize=address,undefined`` to check the service's memory too.
 * **One replica name per machine**: two services on one machine need
   ``--replica-prefix`` (dao's semaphores are named after the SHM's name).
 * ``NET_AGE_US`` compares two machines' clocks: meaningful with NTP (~ms) or PTP (~µs).
@@ -418,7 +510,8 @@ Version 1, integers little-endian; the structures are in ``include/daoNet.h``.
 
   * ``CATALOG`` → ``NODE <node> <version> <domain>``, lines ``SHM <name> <naxis> <s0>
     <s1> <s2> <atype> <nbkw> <fifo> <gpu>``, ``END``; closed.
-  * ``SUBSCRIBE <name> <node>`` → ``OK`` (or ``ERR <why>``), then binary messages both
+  * ``SUBSCRIBE <name> <node> [rate=<Hz>]`` → ``OK`` (or ``ERR <why>``), then binary
+    messages (at most ``rate`` FRAMEs a second, the newest each time; absent or 0: all) both
     ways, each a 64-byte ``DaoNetHeader`` (magic ``DNET``, version, type, flags,
     dropped, counter, sequence, write time, payload size) and its payload:
     ``META`` (``DaoNetMeta``: name, shape, type; then the keywords, ``DaoNetKeyword``),

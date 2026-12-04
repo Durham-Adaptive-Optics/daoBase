@@ -42,6 +42,10 @@
  *   --allow PREFIX       accept only addresses starting so (repeatable; default all)
  *   --no-multicast       no discovery beacons (listed peers only)
  *   --idle SECONDS       drop a replica unmapped for so long (default 30; 0: never)
+ *   --rate HZ            the most frames per second a replica here receives: default 25,
+ *                        a smooth display; 0: every frame (a control loop)
+ *   --rate NAME=HZ       the same for the SHM NAME ("wfsImage", "rtc1:wfsImage", "wfs*"),
+ *                        repeatable: the first that matches wins, else --rate HZ
  *   --read-only          refuse writes coming from other machines
  *   --spin               low latency: the streams poll instead of sleeping (a CPU core
  *                        busy per active stream, on each side; idle when none)
@@ -57,6 +61,9 @@
 
 #define NETD_VERSION     "1.0"
 #define MAX_PEERS        64
+#define MAX_CLIENTS      512              /* connections on the data port at once            */
+#define MAX_CATALOG      100000           /* SHMs listed by one peer                         */
+#define MAX_FRAME_BYTES  (4ULL << 30)     /* the largest frame a replica takes: 4 GiB        */
 #define MAX_LIST         16
 #define NET_KW_COUNT     6
 #define CATALOG_TICK_MS  1000
@@ -83,6 +90,10 @@ typedef struct {
     char bind_ip[64], iface[64], group[64];
     int  data_port, control_port, beacon_port;
     int  multicast, idle_s, read_only, verbose, spin;
+    double rate;                      /* replicas' default frame rate limit, Hz; 0: none */
+    char   rate_name[MAX_LIST][128];  /* --rate NAME=HZ: per SHM ("node:" and a final "*" allowed) */
+    double rate_hz[MAX_LIST];
+    int    n_rates;
     char peers[MAX_LIST][128];
     int  n_peers;
     char allow[MAX_LIST][64];
@@ -91,6 +102,55 @@ typedef struct {
 
 static Config cfg;
 static volatile int stopping = 0;
+static dn_mutex clients_lock;                 /* n_clients: the data port's connections */
+static int n_clients = 0;
+
+/** A frame rate in Hz ("25", "2.5", "0": every frame): 0, or -1 if it is not one. */
+static int parse_rate(const char *text, double *rate)
+{
+    char *end;
+    double v;
+    if (!text || !*text)
+        return -1;
+    v = strtod(text, &end);
+    if (*end != '\0' || !(v >= 0.0) || v != v)       /* also refuses NaN */
+        return -1;
+    *rate = v > DAO_NET_MAX_RATE ? 0.0 : v;
+    return 0;
+}
+
+/** The ns between two frames at this rate (0: no limit). */
+static int64_t rate_period_ns(double rate)
+{
+    return rate > 0.0 ? (int64_t) (1e9 / rate) : 0;
+}
+
+/** Does a --rate pattern ("name", "node:name", either ending in "*") match this SHM? */
+static int rate_match(const char *pattern, const char *node, const char *name)
+{
+    const char *colon = strchr(pattern, ':');
+    size_t n;
+    if (colon) {
+        if (strncmp(pattern, node, (size_t) (colon - pattern)) != 0 || node[colon - pattern] != '\0')
+            return 0;
+        pattern = colon + 1;
+    }
+    n = strlen(pattern);
+    if (n > 0 && pattern[n - 1] == '*')
+        return strncmp(pattern, name, n - 1) == 0;
+    return strcmp(pattern, name) == 0;
+}
+
+/** The frame rate limit of the replica of node:name: the first --rate NAME=HZ that
+ * matches, else --rate HZ. */
+static double rate_for(const char *node, const char *name)
+{
+    int i;
+    for (i = 0; i < cfg.n_rates; i++)
+        if (rate_match(cfg.rate_name[i], node, name))
+            return cfg.rate_hz[i];
+    return cfg.rate;
+}
 
 static void logmsg(int verbose_only, const char *fmt, ...)
 {
@@ -124,6 +184,25 @@ static size_t atype_size(int atype)
 {
     static const size_t sizes[] = {0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 8, 16};
     return atype > 0 && atype <= 12 ? sizes[atype] : 0;
+}
+
+/** A META from the network describes an SHM this side can hold: a known type, 1 to 3
+ * axes of at least one element, nelement their product, at most MAX_FRAME_BYTES. The
+ * frames then received are exactly the replica's array: nothing outside it is written. */
+static int meta_ok(DaoNetMeta *meta)
+{
+    uint64_t n = 1;
+    int i;
+    meta->name[sizeof meta->name - 1] = '\0';
+    if (meta->naxis < 1 || meta->naxis > 3 || atype_size(meta->atype) == 0
+        || meta->elsize != atype_size(meta->atype))
+        return 0;
+    for (i = 0; i < meta->naxis; i++) {
+        if (meta->size[i] < 1 || n > MAX_FRAME_BYTES / meta->size[i])
+            return 0;
+        n *= meta->size[i];
+    }
+    return n == meta->nelement && n <= MAX_FRAME_BYTES / meta->elsize;
 }
 
 /* "rtc1:/tmp/dm1Cmd.im.shm", "dm1Cmd", ... -> node ("" if none) and bare name */
@@ -381,6 +460,10 @@ static int fetch_catalog(const char *addr, int port, char *node, size_t nlen,
         in.nbkw = (uint16_t) nbkw;
         in.fifo = fifo;
         in.gpu = (int) gpu;
+        if (n == MAX_CATALOG) {
+            logmsg(0, "%s:%d lists more than %d SHMs: the rest ignored", addr, port, MAX_CATALOG);
+            break;
+        }
         if (n == cap) {
             ShmInfo *grown;
             cap = cap ? 2 * cap : 64;
@@ -820,6 +903,7 @@ typedef struct {
     char     reader[64], ip[64];
     volatile int done;
     volatile uint64_t echo_cnt;       /* the counter our last write-back produced */
+    double   rate;                    /* the reader's limit, Hz (0: every frame)  */
     int      readers_alive;           /* the upstream thread still running        */
     dn_mutex m;
 } Session;
@@ -940,7 +1024,7 @@ static void run_session(Session *ss)
 {
     Source *src = ss->src;
     uint64_t last = (uint64_t) -1, missed = (uint64_t) -1, seq = 0, meta_gen, dropped = 0;
-    int64_t last_send = dn_mono_ns();
+    int64_t last_send = dn_mono_ns(), last_frame = 0, period = rate_period_ns(ss->rate);
     size_t cap = src->bytes, nb = 0, kw_bytes;
     void *buf = malloc(cap ? cap : 1);
     IMAGE_KEYWORD *kw_sent = NULL;
@@ -1011,6 +1095,20 @@ static void run_session(Session *ss)
             last_send = dn_mono_ns();
             continue;
         }
+        if (period) {
+            /* rate limit: not before its time, then the newest frame (the last one written
+             * always goes, at most a period late); heartbeats while a slow period runs */
+            int64_t wait_ns;
+            while (ok && !ss->done && !stopping && (wait_ns = last_frame + period - dn_mono_ns()) > 0) {
+                dn_sleep_ms((int) (wait_ns > 100000000LL ? 100 : (wait_ns + 999999) / 1000000));
+                if (dn_mono_ns() - last_send >= HEARTBEAT_NS) {
+                    ok = send_header(ss->s, DAO_NET_HEARTBEAT, 0, 0, seq++, 0, 0, 0) == 0;
+                    last_send = dn_mono_ns();
+                }
+            }
+            if (!ok || ss->done || stopping)
+                break;
+        }
         dn_lock(&src->m);
         fresh = copy_frame(src, buf, &cnt, &atime) == 0;
         nb = src->bytes;
@@ -1035,7 +1133,7 @@ static void run_session(Session *ss)
             ok = dn_send_parts(ss->s, parts, lens, 3) == 0;
         }
         last = cnt;
-        last_send = dn_mono_ns();
+        last_send = last_frame = dn_mono_ns();
     }
     if (ok)
         send_header(ss->s, DAO_NET_BYE, 0, 0, seq, 0, 0, 0);
@@ -1087,10 +1185,18 @@ static void *data_client_thread(void *arg)
             goto done;
         }
         snprintf(ss->reader, sizeof ss->reader, "%s", reader);
+        {
+            const char *r = strstr(line, " rate=");      /* absent (an older reader): every frame */
+            if (!r || parse_rate(r + 6, &ss->rate) != 0)
+                ss->rate = 0.0;
+        }
         dn_recv_timeout(ss->s, LINK_TIMEOUT_MS);       /* the reader's heartbeats: every second */
         dn_send_timeout(ss->s, LINK_TIMEOUT_MS);       /* a reader that stopped reading */
         if (dn_send_str(ss->s, "OK\n") == 0) {
-            logmsg(0, "%s -> %s (%s)", name, reader, ss->ip);
+            if (ss->rate > 0.0)
+                logmsg(0, "%s -> %s (%s), at most %g Hz", name, reader, ss->ip, ss->rate);
+            else
+                logmsg(0, "%s -> %s (%s)", name, reader, ss->ip);
             ss->readers_alive = 1;
             if (dn_thread(session_upstream, ss) != 0)
                 ss->readers_alive = 0;
@@ -1116,6 +1222,9 @@ done:
     dn_close(ss->s);
     dn_mutex_destroy(&ss->m);
     free(ss);
+    dn_lock(&clients_lock);
+    n_clients--;
+    dn_unlock(&clients_lock);
     return NULL;
 }
 
@@ -1139,10 +1248,22 @@ static void *data_listener(void *arg)
             dn_close(s);
             continue;
         }
+        dn_lock(&clients_lock);
+        if (n_clients >= MAX_CLIENTS) {
+            dn_unlock(&clients_lock);
+            logmsg(0, "refused %s: %d connections already", ip, MAX_CLIENTS);
+            dn_close(s);
+            continue;
+        }
+        n_clients++;
+        dn_unlock(&clients_lock);
         dn_tune(s);
         ss = (Session *) calloc(1, sizeof *ss);
         if (!ss) {
             dn_close(s);
+            dn_lock(&clients_lock);
+            n_clients--;
+            dn_unlock(&clients_lock);
             continue;
         }
         ss->s = s;
@@ -1153,6 +1274,9 @@ static void *data_listener(void *arg)
             dn_close(s);
             dn_mutex_destroy(&ss->m);
             free(ss);
+            dn_lock(&clients_lock);
+            n_clients--;
+            dn_unlock(&clients_lock);
         }
     }
     return NULL;
@@ -1180,6 +1304,7 @@ typedef struct Replica {
     uint64_t frames, dropped, src_cnt;
     int64_t  src_time, age_us, used_ns, last_frame_ns;   /* used_ns: last known in use */
     double   rate_hz;
+    double   limit;                   /* frames a second asked of the owner (0: every frame) */
     struct Replica *next;
 } Replica;
 
@@ -1327,7 +1452,7 @@ static int replica_session(Replica *r, const char *addr, int port)
     dn_sock s = dn_connect(addr, port, 1000);
     if (s == DN_INVALID)
         return -1;
-    snprintf(line, sizeof line, "SUBSCRIBE %s %s\n", r->name, cfg.node);
+    snprintf(line, sizeof line, "SUBSCRIBE %s %s rate=%g\n", r->name, cfg.node, r->limit);
     dn_recv_timeout(s, LINK_TIMEOUT_MS);
     dn_send_timeout(s, LINK_TIMEOUT_MS);
     if (dn_send_str(s, line) != 0 || dn_recv_line(s, line, sizeof line) != 0 || strcmp(line, "OK") != 0) {
@@ -1352,8 +1477,10 @@ static int replica_session(Replica *r, const char *addr, int port)
             if (h.size < sizeof meta || dn_recv_all(s, &meta, sizeof meta) != 0)
                 break;
             nk = (size_t) (h.size - sizeof meta) / sizeof(DaoNetKeyword);
-            if (nk != meta.nbkw || meta.elsize != atype_size(meta.atype) || meta.naxis < 1 || meta.naxis > 3)
+            if (nk != meta.nbkw || h.size != sizeof meta + nk * sizeof(DaoNetKeyword) || !meta_ok(&meta)) {
+                logmsg(0, "%s: invalid description from the owner: link dropped", r->key);
                 break;
+            }
             free(kws);
             kws = (DaoNetKeyword *) calloc(nk ? nk : 1, sizeof *kws);
             if (!kws || (nk && dn_recv_all(s, kws, nk * sizeof *kws) != 0))
@@ -1591,6 +1718,7 @@ static int want(const char *spec, int keep, int timeout_ms, char *path, size_t p
         shm_path(r->path, sizeof r->path, cfg.prefix, name);
         r->s = DN_INVALID;
         r->used_ns = dn_mono_ns();
+        r->limit = rate_for(owner, name);               /* set by this service only */
         dn_mutex_init(&r->m);
         dn_cond_init(&r->c);
         r->threads = 2;
@@ -1799,10 +1927,10 @@ static void control_status(dn_sock s)
     dn_lock(&replicas_lock);
     for (r = replicas; r; r = r->next) {
         dn_lock(&r->m);
-        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\n", r->key, r->path,
+        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\t%g\n", r->key, r->path,
                  r->state == R_READY ? "up" : r->state == R_DOWN ? "down" : "connecting",
                  (unsigned long long) r->frames, (unsigned long long) r->dropped, r->rate_hz,
-                 (long long) r->age_us, r->keep ? "keep" : "auto");
+                 (long long) r->age_us, r->keep ? "keep" : "auto", r->limit);
         dn_unlock(&r->m);
         dn_send_str(s, out);
     }
@@ -1894,7 +2022,8 @@ static void usage(void)
             "usage: daoShmNetd [--name NODE] [--domain NAME] [--dir DIR] [--replica-prefix P]\n"
             "                  [--port N] [--control-port N] [--beacon-port N] [--group ADDR]\n"
             "                  [--iface ADDR] [--bind ADDR] [--peer HOST[:PORT]]... [--allow PREFIX]...\n"
-            "                  [--no-multicast] [--idle SECONDS] [--read-only] [--spin] [-v]\n"
+            "                  [--no-multicast] [--idle SECONDS] [--rate HZ] [--rate NAME=HZ]...\n"
+            "                  [--read-only] [--spin] [-v]\n"
             "See daoBase docs, \"Network SHMs\", or daoShmNet.py --help.\n", NETD_VERSION);
 }
 
@@ -1918,6 +2047,7 @@ static int parse_args(int argc, char **argv)
     cfg.beacon_port = DAO_NET_BEACON_PORT;
     cfg.multicast = 1;
     cfg.idle_s = 30;
+    cfg.rate = DAO_NET_DEFAULT_RATE;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 #define TAKE(dst) do { if (!v) { usage(); return -1; } snprintf(dst, sizeof dst, "%s", v); i++; } while (0)
@@ -1932,6 +2062,18 @@ static int parse_args(int argc, char **argv)
         else if (strcmp(a, "--control-port") == 0 && v) { cfg.control_port = atoi(v); i++; }
         else if (strcmp(a, "--beacon-port") == 0 && v) { cfg.beacon_port = atoi(v); i++; }
         else if (strcmp(a, "--idle") == 0 && v) { cfg.idle_s = atoi(v); i++; }
+        else if (strcmp(a, "--rate") == 0 && v) {      /* HZ, or NAME=HZ */
+            const char *eq = strrchr(v, '=');
+            if (!eq) {
+                if (parse_rate(v, &cfg.rate) != 0) { usage(); return -1; }
+            } else if (cfg.n_rates < MAX_LIST && eq > v && (size_t) (eq - v) < sizeof cfg.rate_name[0]
+                       && parse_rate(eq + 1, &cfg.rate_hz[cfg.n_rates]) == 0) {
+                memcpy(cfg.rate_name[cfg.n_rates], v, (size_t) (eq - v));
+                cfg.rate_name[cfg.n_rates][eq - v] = '\0';
+                cfg.n_rates++;
+            } else { usage(); return -1; }
+            i++;
+        }
         else if (strcmp(a, "--peer") == 0 && v && cfg.n_peers < MAX_LIST) { snprintf(cfg.peers[cfg.n_peers++], 128, "%s", v); i++; }
         else if (strcmp(a, "--allow") == 0 && v && cfg.n_allow < MAX_LIST) { snprintf(cfg.allow[cfg.n_allow++], 64, "%s", v); i++; }
         else if (strcmp(a, "--no-multicast") == 0) cfg.multicast = 0;
@@ -1978,6 +2120,7 @@ int main(int argc, char **argv)
     dn_mutex_init(&peers_lock);
     dn_mutex_init(&sources_lock);
     dn_mutex_init(&replicas_lock);
+    dn_mutex_init(&clients_lock);
 
     control_l = dn_listen("127.0.0.1", cfg.control_port);
     if (control_l == DN_INVALID) {

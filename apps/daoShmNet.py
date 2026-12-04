@@ -14,7 +14,10 @@ Once each machine runs its service, a program opens an SHM of any machine by its
 usual name ("/tmp/dm1Cmd.im.shm") -- nothing else to do. NAME may name the machine
 ("rtc1:dm1Cmd") when several have that SHM. The service's options (daoShmNetd --help):
 --domain (only services of a domain see each other), --peer HOST (without multicast),
---allow PREFIX, --read-only, --idle SECONDS, ... See daoBase docs, "Network SHMs".
+--allow PREFIX, --read-only, --idle SECONDS, --rate HZ (the frames a second a replica
+here receives: 25 by default; 0: every frame, for a machine running control loops),
+--rate NAME=HZ (one SHM: "wfsImage=0", "rtc1:wfs*=100"; repeatable), ...
+See daoBase docs, "Network SHMs".
 """
 import argparse
 import sys
@@ -62,8 +65,9 @@ def cmd_status(a, extra):
     if st['replicas']:
         print()
         _table([(r['shm'], r['link'], r['frames'], r['dropped'], f"{r['rate_hz']:.1f}",
-                 f"{r['age_us']} us", r['mode'], r['path']) for r in st['replicas']],
-               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'AGE', 'MODE', 'PATH'])
+                 f"{r['limit_hz']:g}" if r['limit_hz'] else 'all', f"{r['age_us']} us", r['mode'], r['path'])
+                for r in st['replicas']],
+               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'LIMIT HZ', 'AGE', 'MODE', 'PATH'])
     if st['sources']:
         print()
         _table([(s['shm'], s['readers'], s['counter']) for s in st['sources']],
