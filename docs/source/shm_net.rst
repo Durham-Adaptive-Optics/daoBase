@@ -258,6 +258,25 @@ so those programs get frames again without reopening anything (a crashed service
 replicas too). On Linux, a stopping service removes the replicas nobody has open, so
 that a later open does not find a dead one.
 
+**As a service, the simple way**: ``daoShmNetdService`` (installed with daoBase) writes
+the service file, asks before each step, and prints the commands to start, stop and
+follow it: systemd on Linux, launchd on macOS. ``-y`` answers yes to every question;
+the options of ``daoShmNetd`` follow ``--``. On Windows, ``daoShmNetdService.ps1``
+(PowerShell) makes a scheduled task at log-on.
+
+.. code-block:: bash
+
+   daoShmNetdService                         # asks for the options, then each step
+   daoShmNetdService -y -- --rate 0          # a control-loop machine, no question
+   daoShmNetdService status                  # installed? running? the commands
+   daoShmNetdService uninstall
+
+.. code-block:: powershell
+
+   .\daoShmNetdService.ps1 install -Yes -- --domain dao --dir C:\tmp
+
+What it does, by hand:
+
 **At boot, Linux (systemd, as the user)**: ``~/.config/systemd/user/daoShmNetd.service``:
 
 .. code-block:: ini
@@ -279,6 +298,10 @@ that a later open does not find a dead one.
    systemctl --user enable --now daoShmNetd
    sudo loginctl enable-linger $USER     # started at boot, before anyone logs in
    journalctl --user -u daoShmNetd       # its log
+
+``daoShmNetd`` finds the installed libdao by itself (built with ``$DAOROOT/lib`` as its
+library path): the service needs no environment. ``systemctl --user status daoShmNetd``
+shows whether it runs; ``systemctl --user restart daoShmNetd`` after an upgrade.
 
 **At log-in, macOS (launchd)**: ``~/Library/LaunchAgents/org.dao.shmnetd.plist``, then
 ``launchctl load ~/Library/LaunchAgents/org.dao.shmnetd.plist``:

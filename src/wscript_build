@@ -79,6 +79,7 @@ if platform.system() != "Windows":
 		cflags = ['-Wall', '-Wextra', '-O2', '-pthread'],
 		ldflags = ['-pthread'],
 		use = ['dao'],
+		rpath = [bld.env.LIBDIR],       # finds the installed libdao by itself: systemd, launchd
 		target = 'daoShmNetd')
 
 	# keeps GPU SHM payloads alive (no CUDA dependency)
