@@ -27,7 +27,7 @@ Python 3 with `venv`.
 Debian or Ubuntu:
 
 ```bash
-sudo apt install build-essential git python3 python3-venv
+sudo apt install build-essential git python3 python3-venv libzstd-dev    # libzstd: optional, daoShmNetd --compress
 ```
 
 Fedora, Rocky or RHEL:
@@ -234,6 +234,10 @@ python -c "import dao; print(dao.shm('rtc1:dm1Cmd').get_data())"   # the SHM dm1
 - A copy receives at most 25 frames a second by default (a smooth display). The
   service sets it: `daoShmNet.py start --rate 0` for every frame (a machine running
   control loops), or `--rate NAME=HZ` for one SHM.
+- Over a slow link (Wi-Fi), `daoShmNet.py start --compress zstd` on the reading
+  machine has the owners compress the frames it receives (lossless). The build
+  uses libzstd when it finds it (`libzstd-dev`, `brew install zstd`); without it,
+  frames go raw.
 - Run the service as the user who runs the dao programs, not as root: the copies
   belong to that user.
 - A service of a pip install and one of a waf install work together.

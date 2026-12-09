@@ -44,6 +44,8 @@ lines of `daoShmNetd` around a failure (`/tmp/daoShmNetd-7709.log`).
 | 2.3 One SHM | reader2: restart its service with `--rate netDemo=10` | reader2 ~10 frames/s; `daoShmNet.py status`: `LIMIT HZ` 10 |
 | 2.4 From C | reader: `examples/shmNet/reader.c` (see the README) on `/tmp/netDemo.im.shm` | frames arrive, no code change |
 | 2.5 Big frames | owner: `python -c "import dao,numpy as n,time; s=dao.shm('/tmp/big.im.shm',n.zeros((1024,1024),n.float32))` then a loop of `s.set_data(...)` at 100 Hz; reader (its service with `--rate 0`): `python examples/shmNet/reader.py --name big` | the rate the network allows (1 GbE: ~25 frames/s of 4 MB); frames whole; `skipped` counts the rest |
+| 2.6 Compression | as 2.5 with a uint16 camera-like image, over Wi-Fi; reader: restart its service with `--compress zstd` (both services built with libzstd: their log says `compression: zstd`) | more frames/s than 2.5, `status`: `CODEC zstd x…`; frames exact (compare a frame on both machines); restart the reader's service with the display open: still exact |
+| 2.7 Clock | the two machines' clocks apart (one without NTP) | `status`: `CLOCK` the offset (±1 ms), `AGE` positive and small; `RATE HZ` ≤ the limit |
 
 Fail: a reader stuck, a torn frame (a spot in two places), `link` down while the
 owner runs.
@@ -108,8 +110,8 @@ owner runs.
 ## 10. Hostile input, with checks of the service's memory (Linux)
 
 ```bash
-cc -O1 -g -fsanitize=address,undefined -pthread -Iinclude src/c/daoShmNetd.c src/c/dao.c \
-   src/c/daoGpu.c src/c/daoThreadPosix.c src/c/daoNetClient.c -o /tmp/asan/daoShmNetd -ldl -lrt
+cc -O1 -g -fsanitize=address,undefined -pthread -Iinclude -DDAO_NET_ZSTD src/c/daoShmNetd.c src/c/dao.c \
+   src/c/daoGpu.c src/c/daoThreadPosix.c src/c/daoNetClient.c -o /tmp/asan/daoShmNetd -lzstd -ldl -lrt
 PATH=/tmp/asan:$PATH ASAN_OPTIONS=detect_leaks=0 DAO_NET_TEST_KEEP=1 python -m pytest test/test_shm_net.py
 grep -E 'AddressSanitizer|runtime error' /tmp/daonetTest*/daoShmNetd.log    # nothing
 ```

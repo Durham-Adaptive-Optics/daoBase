@@ -6,8 +6,8 @@ On any other machine: the writer's image, opened by its name as if it were local
     python reader.py [--name netDemo] [--send 1.5 -0.5 0.25 0]
 
 Prints, once a second: the frames read (each woken by the SHM's semaphore), the spot's
-position, the frames' age (write there -> ready here; needs the machines' clocks in
-sync, NTP or PTP), and the link. --send writes a command back to the writer's machine.
+position, the frames' age (write there -> ready here, on the owner's clock: the
+services measure the offset of the two clocks), and the link. --send writes a command back to the writer's machine.
 """
 import argparse
 import time

@@ -46,6 +46,7 @@ ones:
 | `--domain NAME` | the machines of one instrument see each other (default `dao`) |
 | `--rate HZ` | the frames a second a copy receives (default 25; `0`: every frame, for a machine running control loops) |
 | `--rate NAME=HZ` | the same for one SHM (repeatable) |
+| `--compress zstd` | the frames a copy receives compressed by their owner, lossless: for a slow link such as Wi-Fi (`--compress NAME=zstd` for one SHM; needs libzstd at build time) |
 | `--peer HOST` | another machine, when the network does not pass multicast (repeatable) |
 | `--dir DIR` | the folder of the SHMs (default `/tmp`; on Windows, see below) |
 
