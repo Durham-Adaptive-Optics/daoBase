@@ -64,10 +64,14 @@ def cmd_status(a, extra):
         print('no other machine seen (same --domain? multicast allowed? else --peer HOST)')
     if st['replicas']:
         print()
+        def clock(r):                   # the owner's clock minus ours; '?': AGE not corrected
+            c = r.get('clock_offset_us')
+            return '?' if c is None else f"{c / 1000:+.1f} ms"
         _table([(r['shm'], r['link'], r['frames'], r['dropped'], f"{r['rate_hz']:.1f}",
-                 f"{r['limit_hz']:g}" if r['limit_hz'] else 'all', f"{r['age_us']} us", r['mode'], r['path'])
+                 f"{r['limit_hz']:g}" if r['limit_hz'] else 'all', f"{r['age_us'] / 1000:.1f} ms", clock(r),
+                 r['mode'], r['path'])
                 for r in st['replicas']],
-               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'LIMIT HZ', 'AGE', 'MODE', 'PATH'])
+               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'LIMIT HZ', 'AGE', 'CLOCK', 'MODE', 'PATH'])
     if st['sources']:
         print()
         _table([(s['shm'], s['readers'], s['counter']) for s in st['sources']],

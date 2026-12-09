@@ -98,7 +98,9 @@ Its keywords say how fresh it is (``daoNet.keywords(shm)`` in Python):
      - 1: connected to its owner; 0: not (the last frame stays)
    * - ``NET_AGE_US``
      - the last frame's age when it arrived: its write on the source to its publication
-       here, µs (needs the machines' clocks in sync: NTP, better PTP)
+       here, µs, on the owner's clock: the service measures the offset of the two clocks
+       from its heartbeats (round trips, as NTP), so the machines' clocks need not agree
+       (an owner older than this keeps the raw difference of the two clocks)
    * - ``NET_DROPPED``
      - frames the owner skipped for this reader (it always sends the newest)
    * - ``NET_SRC_CNT``, ``NET_SRC_TIME``
@@ -145,7 +147,7 @@ The service, from Python and the command line
    daoShmNet.py start [options]     # the service, in the background (options: below)
    daoShmNet.py stop
    daoShmNet.py ls                  # every SHM of the network
-   daoShmNet.py status              # peers, replicas (link, frames, skipped, rate, age), streams
+   daoShmNet.py status              # peers, replicas (link, frames, skipped, rate, age, clock), streams
    daoShmNet.py want NAME [--keep]  # replicate NAME here now; --keep: even when unused
    daoShmNet.py release NAME        # stop replicating NAME here
    daoShmNet.py ping
@@ -526,7 +528,10 @@ Limits
   built with ``-fsanitize=address,undefined`` to check the service's memory too.
 * **One replica name per machine**: two services on one machine need
   ``--replica-prefix`` (dao's semaphores are named after the SHM's name).
-* ``NET_AGE_US`` compares two machines' clocks: meaningful with NTP (~ms) or PTP (~µs).
+* ``NET_AGE_US`` is corrected by the clock offset measured over the link, from the round
+  trip of least delay among the last 8 heartbeats (``CLOCK`` in ``status``): good to about
+  half of the remaining asymmetry of the link (well under a ms on a wired LAN, a few ms
+  over Wi-Fi). ``RATE HZ`` counts the frames over windows of at least a second.
 
 
 Wire protocol

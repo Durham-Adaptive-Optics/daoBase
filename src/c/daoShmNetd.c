@@ -70,6 +70,8 @@
 #define PEER_EXPIRE_NS   (6LL * 1000000000LL)
 #define LINK_TIMEOUT_MS  4000
 #define HEARTBEAT_NS     (1LL * 1000000000LL)
+#define CLOCK_SAMPLES    8              /* clock replies kept per replica: the fastest one is used */
+#define RATE_WINDOW_NS   (1LL * 1000000000LL)   /* a replica's rate: frames counted over >= 1 s */
 
 #ifdef _MSC_VER
 #  define MEMORY_BARRIER() MemoryBarrier()
@@ -924,6 +926,8 @@ typedef struct {
     double   rate;                    /* the reader's limit, Hz (0: every frame)  */
     int      readers_alive;           /* the upstream thread still running        */
     dn_mutex m;
+    int      ping_pending;            /* a clock request to answer (src->m)       */
+    int64_t  ping_t1, ping_t2;        /* its send time (reader's clock), its arrival here */
 } Session;
 
 static DaoNetHeader make_header(uint16_t type, uint32_t flags, uint64_t cnt, uint64_t seq,
@@ -1000,6 +1004,15 @@ static void *session_upstream(void *arg)
         if (h.type != DAO_NET_WRITE) {
             if (h.size > 0)
                 break;                                  /* unexpected payload: resynchronising is not worth it */
+            if (h.type == DAO_NET_HEARTBEAT && h.atime_ns != 0) {   /* a clock request: the sender answers */
+                int64_t t2 = dn_real_ns();
+                dn_lock(&src->m);
+                ss->ping_t1 = h.atime_ns;
+                ss->ping_t2 = t2;
+                ss->ping_pending = 1;
+                dn_cond_broadcast(&src->c);
+                dn_unlock(&src->m);
+            }
             continue;
         }
         if (h.size > (uint64_t) src->bytes + 65536)
@@ -1037,6 +1050,26 @@ static void *session_upstream(void *arg)
     return NULL;
 }
 
+/** Answers the reader's clock request, if one waits: 1 if a reply went, 0 if none
+ * waited, -1 if the link broke. Only the sending thread writes on the socket. */
+static int send_clock_reply(Session *ss, uint64_t *seq)
+{
+    int64_t t1, t2;
+    DaoNetHeader h;
+    dn_lock(&ss->src->m);
+    if (!ss->ping_pending) {
+        dn_unlock(&ss->src->m);
+        return 0;
+    }
+    ss->ping_pending = 0;
+    t1 = ss->ping_t1;
+    t2 = ss->ping_t2;
+    dn_unlock(&ss->src->m);
+    h = make_header(DAO_NET_HEARTBEAT, DAO_NET_FLAG_TIME, (uint64_t) t1, (*seq)++, t2, 0, 0);
+    h.reserved[0] = (uint64_t) dn_real_ns();          /* t3, as late as possible */
+    return dn_send_all(ss->s, &h, sizeof h) == 0 ? 1 : -1;
+}
+
 /** Streams a source to one reader: the newest frame each time, heartbeats when idle. */
 static void run_session(Session *ss)
 {
@@ -1068,7 +1101,8 @@ static void run_session(Session *ss)
                     break;
                 dn_cpu_relax();
                 if ((++spins & 0xFFF) == 0 && (dn_mono_ns() - last_send >= HEARTBEAT_NS
-                                               || src->meta_gen != meta_gen || src->broken))
+                                               || src->meta_gen != meta_gen || src->broken
+                                               || ss->ping_pending))
                     break;
             }
             dn_lock(&src->m);
@@ -1078,7 +1112,7 @@ static void run_session(Session *ss)
         dn_lock(&src->m);
         /* asleep until a frame newer than the last sent (and than one it could not copy) */
         while ((src->cnt == last || src->cnt == missed) && src->meta_gen == meta_gen && !ss->done
-               && !stopping && !src->broken && dn_mono_ns() - last_send < HEARTBEAT_NS)
+               && !stopping && !src->broken && !ss->ping_pending && dn_mono_ns() - last_send < HEARTBEAT_NS)
             dn_cond_wait_ms(&src->c, &src->m, 250);
         if (src->broken) {                              /* cannot be reopened: the reader reconnects */
             dn_unlock(&src->m);
@@ -1108,6 +1142,16 @@ static void run_session(Session *ss)
         dn_unlock(&src->m);
         if (!ok || ss->done || stopping)
             break;
+        {
+            int replied = send_clock_reply(ss, &seq);  /* a clock reply also tells it the link lives */
+            ok = replied >= 0;
+            if (replied > 0)
+                last_send = dn_mono_ns();
+            if (!ok)
+                break;
+            if (!fresh && replied > 0)
+                continue;
+        }
         if (!fresh) {                                   /* idle: tell it the link lives */
             ok = send_header(ss->s, DAO_NET_HEARTBEAT, 0, 0, seq++, 0, 0, 0) == 0;
             last_send = dn_mono_ns();
@@ -1119,6 +1163,10 @@ static void run_session(Session *ss)
             int64_t wait_ns;
             while (ok && !ss->done && !stopping && (wait_ns = last_frame + period - dn_mono_ns()) > 0) {
                 dn_sleep_ms((int) (wait_ns > 100000000LL ? 100 : (wait_ns + 999999) / 1000000));
+                if (send_clock_reply(ss, &seq) < 0) {
+                    ok = 0;
+                    break;
+                }
                 if (dn_mono_ns() - last_send >= HEARTBEAT_NS) {
                     ok = send_header(ss->s, DAO_NET_HEARTBEAT, 0, 0, seq++, 0, 0, 0) == 0;
                     last_send = dn_mono_ns();
@@ -1321,7 +1369,12 @@ typedef struct Replica {
     uint64_t my_cnt;                  /* the counter our last publication left      */
     uint64_t frames, dropped, src_cnt;
     int64_t  src_time, age_us, used_ns, last_frame_ns;   /* used_ns: last known in use */
-    double   rate_hz;
+    double   rate_hz;                 /* frames counted over the last window (>= 1 s) */
+    int64_t  win_start_ns;            /* that window: its first frame, frames since */
+    uint64_t win_frames;
+    int64_t  ck_offset[CLOCK_SAMPLES], ck_delay[CLOCK_SAMPLES];   /* the owner's clock replies */
+    int      ck_n, ck_next, clock_ok;
+    int64_t  clock_offset_ns;         /* the owner's clock minus ours, from the fastest reply */
     double   limit;                   /* frames a second asked of the owner (0: every frame) */
     struct Replica *next;
 } Replica;
@@ -1350,6 +1403,33 @@ static void set_kw_long(Replica *r, const char *kname, int64_t v)
         k->value.numl = v;
 }
 
+/** One clock reply of the owner (NTP's four times, UTC ns): the offset of its clock
+ * from ours, from the reply of the shortest round trip among the last CLOCK_SAMPLES
+ * (the least queued on the way: Wi-Fi bursts, a busy link). r->m held. */
+static void clock_sample(Replica *r, int64_t t1, int64_t t2, int64_t t3, int64_t t4)
+{
+    int64_t delay = (t4 - t1) - (t3 - t2);
+    int i, best = 0;
+    if (t2 == 0 || t3 < t2 || delay < 0)
+        return;                                         /* not a usable reply (a clock stepped) */
+    r->ck_offset[r->ck_next] = ((t2 - t1) + (t3 - t4)) / 2;
+    r->ck_delay[r->ck_next] = delay;
+    r->ck_next = (r->ck_next + 1) % CLOCK_SAMPLES;
+    if (r->ck_n < CLOCK_SAMPLES)
+        r->ck_n++;
+    for (i = 1; i < r->ck_n; i++)
+        if (r->ck_delay[i] < r->ck_delay[best])
+            best = i;
+    r->clock_offset_ns = r->ck_offset[best];
+    r->clock_ok = 1;
+}
+
+/** The time on the owner's clock now: ours, corrected once its clock replies came. r->m held. */
+static int64_t owner_now_ns(const Replica *r)
+{
+    return dn_real_ns() + (r->clock_ok ? r->clock_offset_ns : 0);
+}
+
 /** (Re)create the replica for this shape and type: 0, or -1. r->m held. */
 static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeyword *kws)
 {
@@ -1360,7 +1440,7 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
                                               "NET_AGE_US", "NET_DROPPED", "NET_LINK"};
     static const char *comments[NET_KW_COUNT] = {
         "a network replica of the SHM of this machine", "the source's SHM counter of the last frame",
-        "the last frame's write time on the source, UTC ns", "its age here, us (clocks synchronised)",
+        "the last frame's write time on the source, UTC ns", "its age here, us (on the owner's clock)",
         "frames the owner skipped (latest-frame streaming)", "1: the owner is connected, 0: not"};
     if (r->created) {
         IMAGE_METADATA *md = r->img.md;
@@ -1482,6 +1562,8 @@ static int replica_session(Replica *r, const char *addr, int port)
     }
     dn_lock(&r->m);
     r->s = s;
+    r->ck_n = r->ck_next = r->clock_ok = 0;            /* maybe another owner: its clock anew */
+    r->win_start_ns = 0;
     dn_unlock(&r->m);
     for (;;) {
         DaoNetHeader h;
@@ -1489,8 +1571,15 @@ static int replica_session(Replica *r, const char *addr, int port)
             break;
         if (r->stop || dn_recv_all(s, &h, sizeof h) != 0 || h.magic != DAO_NET_MAGIC || h.type == DAO_NET_BYE)
             break;
-        if (h.type == DAO_NET_HEARTBEAT)
+        if (h.type == DAO_NET_HEARTBEAT) {
+            if ((h.flags & DAO_NET_FLAG_TIME) && h.cnt0 != 0) {   /* the owner's clock reply */
+                int64_t t4 = dn_real_ns();
+                dn_lock(&r->m);
+                clock_sample(r, (int64_t) h.cnt0, h.atime_ns, (int64_t) h.reserved[0], t4);
+                dn_unlock(&r->m);
+            }
             continue;
+        }
         if (h.type == DAO_NET_META) {
             size_t nk;
             if (h.size < sizeof meta || dn_recv_all(s, &meta, sizeof meta) != 0)
@@ -1536,7 +1625,7 @@ static int replica_session(Replica *r, const char *addr, int port)
             dn_lock(&r->m);
             publish = trailer == h.cnt0 && !(h.flags & DAO_NET_FLAG_ECHO);
             if (publish) {
-                int64_t now = dn_real_ns();
+                int64_t now = owner_now_ns(r), mono = dn_mono_ns();
                 set_kw_long(r, "NET_SRC_CNT", (int64_t) h.cnt0);
                 set_kw_long(r, "NET_SRC_TIME", h.atime_ns);
                 set_kw_long(r, "NET_AGE_US", h.atime_ns ? (now - h.atime_ns) / 1000 : 0);
@@ -1544,12 +1633,17 @@ static int replica_session(Replica *r, const char *addr, int port)
                 set_kw_long(r, "NET_LINK", 1);
                 daoShmSetDataPartFinalize(&r->img);     /* counter + 1, every semaphore posted */
                 r->my_cnt = replica_counter(r);
-                if (r->last_frame_ns) {
-                    double dt = (double) (dn_mono_ns() - r->last_frame_ns) * 1e-9;
-                    if (dt > 0)
-                        r->rate_hz = r->rate_hz > 0 ? 0.9 * r->rate_hz + 0.1 / dt : 1.0 / dt;
+                /* the rate: frames counted over a window of at least a second (an average of
+                 * 1/dt is thrown far off by frames arriving in bursts, as over Wi-Fi) */
+                if (r->win_start_ns == 0) {
+                    r->win_start_ns = mono;
+                    r->win_frames = 0;
+                } else if (++r->win_frames, mono - r->win_start_ns >= RATE_WINDOW_NS) {
+                    r->rate_hz = (double) r->win_frames * 1e9 / (double) (mono - r->win_start_ns);
+                    r->win_start_ns = mono;
+                    r->win_frames = 0;
                 }
-                r->last_frame_ns = dn_mono_ns();
+                r->last_frame_ns = mono;
                 r->frames++;
                 r->dropped = h.dropped;
                 r->src_cnt = h.cnt0;
@@ -1646,7 +1740,7 @@ static void *replica_watch_thread(void *arg)
         dn_lock(&r->m);
         forward_local_write(r);
         if (r->s != DN_INVALID && dn_mono_ns() - last_beat > HEARTBEAT_NS) {
-            if (send_header(r->s, DAO_NET_HEARTBEAT, 0, 0, 0, 0, 0, 0) != 0)
+            if (send_header(r->s, DAO_NET_HEARTBEAT, 0, 0, 0, dn_real_ns(), 0, 0) != 0)   /* t1: a clock request */
                 dn_shutdown(r->s);
             last_beat = dn_mono_ns();
         }
@@ -2012,11 +2106,20 @@ static void control_status(dn_sock s)
     dn_unlock(&peers_lock);
     dn_lock(&replicas_lock);
     for (r = replicas; r; r = r->next) {
+        double rate;
+        int64_t since;
         dn_lock(&r->m);
-        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\t%g\n", r->key, r->path,
-                 r->state == R_READY ? "up" : r->state == R_DOWN ? "down" : "connecting",
-                 (unsigned long long) r->frames, (unsigned long long) r->dropped, r->rate_hz,
-                 (long long) r->age_us, r->keep ? "keep" : "auto", r->limit);
+        /* no frame for a while (over 2 s and 3 periods): it does not flow now */
+        rate = r->rate_hz;
+        since = dn_mono_ns() - r->last_frame_ns;
+        if (r->last_frame_ns == 0 || (since > 2 * RATE_WINDOW_NS && (rate <= 0 || since > (int64_t) (3e9 / rate))))
+            rate = 0.0;
+        /* + the owner's clock minus ours, us, and whether it is known (0: an older owner, or not yet) */
+        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\t%g\t%lld\t%d\n", r->key,
+                 r->path, r->state == R_READY ? "up" : r->state == R_DOWN ? "down" : "connecting",
+                 (unsigned long long) r->frames, (unsigned long long) r->dropped, rate,
+                 (long long) r->age_us, r->keep ? "keep" : "auto", r->limit,
+                 (long long) (r->clock_offset_ns / 1000), r->clock_ok);
         dn_unlock(&r->m);
         dn_send_str(s, out);
     }

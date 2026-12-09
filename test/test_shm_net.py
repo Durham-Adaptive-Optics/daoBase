@@ -243,6 +243,24 @@ def test_a_replica_receives_25_frames_a_second_by_default(services):
     assert daoNet.keywords(r)['NET_DROPPED'] > 0              # the frames in between: skipped
 
 
+def test_status_rate_clock_and_age(services):
+    """RATE HZ counts frames over >= 1 s (not an average of 1/dt, thrown off by bursts),
+    falls to 0 when frames stop; the owner's clock is measured from the heartbeats (one
+    machine here: an offset of ~0) and corrects AGE."""
+    src = _source('rateck', np.zeros(64, np.float32))
+    _wait_listed('rateck')
+    r = daoShm.shm('nodeA:rateck')
+    _write_for(src, 3.0, 200)                                 # 200 Hz on the owner, 25 Hz limit
+    rep = _replica('nodeA:rateck')
+    assert 15 <= rep['rate_hz'] <= 30, rep['rate_hz']
+    assert rep['clock_offset_us'] is not None                 # a clock reply came (every second)
+    assert abs(rep['clock_offset_us']) < 5000, rep['clock_offset_us']
+    assert 0 <= rep['age_us'] < 1000000, rep['age_us']
+    assert 0 <= daoNet.keywords(r)['NET_AGE_US'] < 1000000
+    time.sleep(3.5)                                           # no frame: it does not flow now
+    assert _replica('nodeA:rateck')['rate_hz'] == 0.0
+
+
 def test_the_service_sets_a_rate_per_shm(services):
     """B runs with --rate fastx=0 --rate nodeA:ten*=10 (the fixture)."""
     fast = _source('fastx', np.zeros(64, np.float32))

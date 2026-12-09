@@ -105,7 +105,10 @@ class Client:
             elif f[0] == 'REPLICA' and len(f) >= 9:
                 st['replicas'].append({'shm': f[1], 'path': f[2], 'link': f[3], 'frames': int(f[4]),
                                        'dropped': int(f[5]), 'rate_hz': float(f[6]), 'age_us': int(f[7]),
-                                       'mode': f[8], 'limit_hz': float(f[9]) if len(f) >= 10 else 0.0})
+                                       'mode': f[8], 'limit_hz': float(f[9]) if len(f) >= 10 else 0.0,
+                                       # the owner's clock minus ours, us (None: not known, the
+                                       # owner older or no clock reply yet): AGE is corrected by it
+                                       'clock_offset_us': int(f[10]) if len(f) >= 12 and f[11] == '1' else None})
             elif f[0] == 'SOURCE' and len(f) >= 4:
                 st['sources'].append({'shm': f[1], 'readers': int(f[2]), 'counter': int(f[3])})
         return st

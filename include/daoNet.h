@@ -100,6 +100,12 @@ enum {
 };
 
 #define DAO_NET_FLAG_ECHO  1u   /**< FRAME: the owner writing back this subscriber's own WRITE */
+#define DAO_NET_FLAG_TIME  2u   /**< HEARTBEAT, owner to reader: a clock reply. cnt0 = the reader's
+                                     send time t1, atime_ns = the owner's receive time t2,
+                                     reserved[0] = the owner's reply time t3 (UTC ns). A reader's
+                                     heartbeat carries its send time t1 in atime_ns (0: no reply
+                                     wanted); an older owner ignores it, an older reader ignores
+                                     the reply */
 
 typedef struct {
     uint32_t magic;       /**< DAO_NET_MAGIC                                           */
