@@ -1504,7 +1504,6 @@ typedef struct Replica {
     int      ck_n, ck_next, clock_ok;
     int64_t  clock_offset_ns;         /* the owner's clock minus ours, from the fastest reply */
     int      codec;                   /* 1: the owner sends compressed frames (zstd)  */
-    size_t   elsize;                  /* bytes per element: the byte shuffle          */
     void    *zbuf, *ubuf;             /* a compressed frame, and it decompressed       */
     size_t   zcap, ucap;
     void    *dctx;                    /* ZSTD_DCtx                                     */
@@ -1606,7 +1605,11 @@ static int unpack_frame(Replica *r, size_t packed)
     n = ZSTD_decompressDCtx((ZSTD_DCtx *) r->dctx, r->ubuf, r->bytes, r->zbuf, packed);
     if (ZSTD_isError(n) || n != r->bytes)
         return -1;
-    unshuffle_bytes((uint8_t *) r->img.array.V, (const uint8_t *) r->ubuf, r->bytes, r->elsize);
+    /* the element size of the replica's own type: right however it was made (created
+     * from META, or adopted from the file a previous run left, never through META's
+     * description of the shape) */
+    unshuffle_bytes((uint8_t *) r->img.array.V, (const uint8_t *) r->ubuf, r->bytes,
+                    atype_size(r->img.md[0].atype));
     return 0;
 #else
     (void) r; (void) packed;
@@ -1686,7 +1689,6 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
 #endif
     r->created = 1;
     r->bytes = (size_t) meta->nelement * (size_t) meta->elsize;
-    r->elsize = (size_t) meta->elsize;
     r->my_cnt = replica_counter(r);
     /* the watch thread's semaphore, taken now, before any reader can open the replica:
      * taken later (it drains it), the post of a write made right after the open was

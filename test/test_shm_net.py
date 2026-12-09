@@ -373,6 +373,28 @@ def test_a_restarted_service_takes_its_replicas_over(services):
     assert np.array_equal(daoShm.shm('nodeA:kept2').get_data(), np.full(4, 2))   # a new open too
 
 
+def test_a_restarted_service_decompresses_its_adopted_replicas(services):
+    """The reader's service restarts and adopts the replica it left (a display keeps it
+    open): the compressed frames still arrive exact (the byte shuffle undone with the
+    replica's element size, which the adopted replica has from its file, not from META)."""
+    if not _zstd_built():
+        pytest.skip('daoShmNetd built without libzstd')
+    rng = np.random.default_rng(3)
+    src = _source('zcKept', _image((128, 128), 0, rng))
+    _wait_listed('zcKept')
+    r = daoShm.shm('nodeA:zcKept')                            # a display keeps it open
+    first = _image((128, 128), 1, rng)
+    src.set_data(first)
+    assert _eventually(lambda: np.array_equal(r.get_data(), first), 3.0)
+    _stop(services['B'])                                      # the reader's service restarts:
+    services['B'] = _start(B, A, B_EXTRA)                     # it adopts the replica it left
+    last = _image((128, 128), 2, rng)
+    src.set_data(last)
+    assert _eventually(lambda: daoNet.keywords(r)['NET_LINK'] == 1 and np.array_equal(r.get_data(), last), 8.0), \
+        'adopted compressed replica: frames not exact'
+    assert _replica('nodeA:zcKept')['codec'] == 'zstd'
+
+
 _WRITER = """
 import sys, time, numpy as np, daoShm
 s = daoShm.shm(sys.argv[1], np.zeros((32, 32), np.float32)); k = 0
