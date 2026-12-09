@@ -108,7 +108,11 @@ class Client:
                                        'mode': f[8], 'limit_hz': float(f[9]) if len(f) >= 10 else 0.0,
                                        # the owner's clock minus ours, us (None: not known, the
                                        # owner older or no clock reply yet): AGE is corrected by it
-                                       'clock_offset_us': int(f[10]) if len(f) >= 12 and f[11] == '1' else None})
+                                       'clock_offset_us': int(f[10]) if len(f) >= 12 and f[11] == '1' else None,
+                                       # 'zstd' when the owner compresses its frames, else None;
+                                       # ratio: bytes of the frames over bytes on the wire
+                                       'codec': f[12] if len(f) >= 14 and f[12] != '-' else None,
+                                       'ratio': float(f[13]) if len(f) >= 14 else 1.0})
             elif f[0] == 'SOURCE' and len(f) >= 4:
                 st['sources'].append({'shm': f[1], 'readers': int(f[2]), 'counter': int(f[3])})
         return st

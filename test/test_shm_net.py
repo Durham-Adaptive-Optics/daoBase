@@ -28,7 +28,7 @@ A = {'node': 'nodeA', 'dir': f'/tmp/daonetTestA{os.getpid()}', 'port': BASE, 'co
 B = {'node': 'nodeB', 'dir': f'/tmp/daonetTestB{os.getpid()}', 'port': BASE + 10, 'control': BASE + 11,
      'prefix': 'B_'}
 DOMAIN = f'test{os.getpid()}'
-B_EXTRA = ['--idle', '3', '--rate', 'fastx=0', '--rate', 'nodeA:ten*=10']
+B_EXTRA = ['--idle', '3', '--rate', 'fastx=0', '--rate', 'nodeA:ten*=10', '--compress', 'zc*=zstd']
 
 
 def _start(svc, peer, extra=()):
@@ -259,6 +259,71 @@ def test_status_rate_clock_and_age(services):
     assert 0 <= daoNet.keywords(r)['NET_AGE_US'] < 1000000
     time.sleep(3.5)                                           # no frame: it does not flow now
     assert _replica('nodeA:rateck')['rate_hz'] == 0.0
+
+
+def _zstd_built():
+    """this daoShmNetd compresses (built with libzstd): it says so when it starts"""
+    log = open(os.path.join(B['dir'], 'daoShmNetd.log')).read()
+    return 'compression: zstd' in log
+
+
+def _image(shape, k, rng):
+    """a camera-like uint16 frame: a smooth spot that moves with k, read noise"""
+    y, x = np.mgrid[:shape[0], :shape[1]]
+    spot = 3000 * np.exp(-((x - shape[1] / 2 - k % 20) ** 2 + (y - shape[0] / 2) ** 2) / 200.0)
+    return (spot + rng.normal(100, 5, shape)).clip(0, 4095).astype(np.uint16)
+
+
+def test_compressed_frames_arrive_exact(services):
+    """B runs with --compress zc*=zstd: its replicas of zc* receive frames compressed by
+    the owner (byte shuffle + zstd), decompressed exactly; other SHMs stay raw."""
+    if not _zstd_built():
+        pytest.skip('daoShmNetd built without libzstd')
+    rng = np.random.default_rng(1)
+    src = _source('zcImg', _image((256, 256), 0, rng))
+    _wait_listed('zcImg')
+    r = daoShm.shm('nodeA:zcImg')
+    for k in range(1, 60):                                    # ~2.4 s at 25 Hz
+        last = _image((256, 256), k, rng)
+        src.set_data(last)
+        time.sleep(0.04)
+    assert _eventually(lambda: np.array_equal(r.get_data(), last), 2.0)   # the last one, exact
+    time.sleep(1.2)
+    rep = _replica('nodeA:zcImg')
+    assert rep['codec'] == 'zstd'
+    assert rep['ratio'] > 1.3, rep['ratio']                   # noisy 12-bit frames: about x2
+    assert rep['limit_hz'] == 25 and rep['rate_hz'] <= 30, rep['rate_hz']   # codec= keeps rate=
+    src.set_data(last)                                        # and every frame was exact
+    assert _eventually(lambda: np.array_equal(r.get_data(), last), 2.0)
+    _source('plainImg', np.zeros((64, 64), np.uint16))
+    _wait_listed('plainImg')
+    daoShm.shm('nodeA:plainImg')
+    assert _replica('nodeA:plainImg')['codec'] is None       # not asked: raw
+
+
+def test_compressed_noise_small_frames_writes_and_shapes(services):
+    """What does not compress goes raw (exact all the same), a small frame too; a write on
+    a compressed replica reaches its owner; another shape and type is followed."""
+    if not _zstd_built():
+        pytest.skip('daoShmNetd built without libzstd')
+    rng = np.random.default_rng(2)
+    noise = _source('zcNoise', rng.random((128, 128)).astype(np.float32))
+    small = _source('zcSmall', np.arange(16, dtype=np.float32))
+    _wait_listed('zcNoise')
+    _wait_listed('zcSmall')
+    rn, rs = daoShm.shm('nodeA:zcNoise'), daoShm.shm('nodeA:zcSmall')
+    frame = rng.random((128, 128)).astype(np.float32)
+    noise.set_data(frame)
+    assert _eventually(lambda: np.array_equal(rn.get_data(), frame), 2.0)
+    small.set_data(np.arange(16, dtype=np.float32) * 2)
+    assert _eventually(lambda: np.array_equal(rs.get_data(), np.arange(16) * 2), 2.0)
+    rs.set_data(np.full(16, 7, np.float32))                  # written on "B": raw, to the owner
+    assert _eventually(lambda: np.array_equal(small.get_data(), np.full(16, 7)), 2.0)
+    _source('zcNoise', np.full((32, 48), 513, np.uint16))   # recreated: another shape and type
+    assert _eventually(lambda: daoShm.shm(rn.image.name.decode()).get_data().shape == (32, 48), 6.0)
+    rn2 = daoShm.shm(rn.image.name.decode())
+    assert _eventually(lambda: np.array_equal(rn2.get_data(), np.full((32, 48), 513)), 3.0)
+    assert _replica('nodeA:zcNoise')['codec'] == 'zstd'
 
 
 def test_the_service_sets_a_rate_per_shm(services):

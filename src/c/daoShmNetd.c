@@ -46,6 +46,10 @@
  *                        a smooth display; 0: every frame (a control loop)
  *   --rate NAME=HZ       the same for the SHM NAME ("wfsImage", "rtc1:wfsImage", "wfs*"),
  *                        repeatable: the first that matches wins, else --rate HZ
+ *   --compress zstd|none the frames a replica here receives, compressed by its owner
+ *                        (byte shuffle + zstd, lossless): for a slow link (Wi-Fi). Costs
+ *                        the owner some CPU per frame; default none
+ *   --compress NAME=zstd|none  the same for the SHM NAME, as --rate NAME=HZ (repeatable)
  *   --read-only          refuse writes coming from other machines
  *   --spin               low latency: the streams poll instead of sleeping (a CPU core
  *                        busy per active stream, on each side; idle when none)
@@ -58,6 +62,9 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdarg.h>
+#ifdef DAO_NET_ZSTD
+#include <zstd.h>                    /* optional: frames compressed for slow links */
+#endif
 
 #define NETD_VERSION     "1.0"
 #define MAX_PEERS        64
@@ -66,6 +73,8 @@
 #define MAX_FRAME_BYTES  (4ULL << 30)     /* the largest frame a replica takes: 4 GiB        */
 #define MAX_LIST         16
 #define NET_KW_COUNT     6
+#define ZSTD_LEVEL       1                /* fast: a frame of 4 MB in ~1 ms (byte-shuffled)  */
+#define MIN_COMPRESS     4096             /* smaller frames go raw: not worth the CPU        */
 #define CATALOG_TICK_MS  1000
 #define PEER_EXPIRE_NS   (6LL * 1000000000LL)
 #define LINK_TIMEOUT_MS  4000
@@ -96,6 +105,10 @@ typedef struct {
     char   rate_name[MAX_LIST][128];  /* --rate NAME=HZ: per SHM ("node:" and a final "*" allowed) */
     double rate_hz[MAX_LIST];
     int    n_rates;
+    int    compress;                  /* --compress zstd: replicas' frames compressed by the owner */
+    char   comp_name[MAX_LIST][128];  /* --compress NAME=zstd|none: per SHM, as --rate */
+    int    comp_on[MAX_LIST];
+    int    n_comps;
     char peers[MAX_LIST][128];
     int  n_peers;
     char allow[MAX_LIST][64];
@@ -152,6 +165,53 @@ static double rate_for(const char *node, const char *name)
         if (rate_match(cfg.rate_name[i], node, name))
             return cfg.rate_hz[i];
     return cfg.rate;
+}
+
+/** Does the replica of node:name ask its owner for compressed frames? The first
+ * --compress NAME=... that matches, else --compress. */
+static int compress_for(const char *node, const char *name)
+{
+    int i;
+    for (i = 0; i < cfg.n_comps; i++)
+        if (rate_match(cfg.comp_name[i], node, name))
+            return cfg.comp_on[i];
+    return cfg.compress;
+}
+
+/** "zstd" (1), "none" (0), else -1. */
+static int parse_codec(const char *text)
+{
+    if (strcmp(text, "zstd") == 0)
+        return 1;
+    if (strcmp(text, "none") == 0)
+        return 0;
+    return -1;
+}
+
+/* Byte shuffle: byte k of every element together, then byte k+1... An image's high
+ * bytes vary little from pixel to pixel: grouped, they compress far better. */
+static void shuffle_bytes(uint8_t *dst, const uint8_t *src, size_t bytes, size_t es)
+{
+    size_t n = es ? bytes / es : 0, i, b;
+    if (es <= 1 || n * es != bytes) {
+        memcpy(dst, src, bytes);
+        return;
+    }
+    for (b = 0; b < es; b++)
+        for (i = 0; i < n; i++)
+            dst[b * n + i] = src[i * es + b];
+}
+
+static void unshuffle_bytes(uint8_t *dst, const uint8_t *src, size_t bytes, size_t es)
+{
+    size_t n = es ? bytes / es : 0, i, b;
+    if (es <= 1 || n * es != bytes) {
+        memcpy(dst, src, bytes);
+        return;
+    }
+    for (b = 0; b < es; b++)
+        for (i = 0; i < n; i++)
+            dst[i * es + b] = src[b * n + i];
 }
 
 static void logmsg(int verbose_only, const char *fmt, ...)
@@ -926,6 +986,7 @@ typedef struct {
     double   rate;                    /* the reader's limit, Hz (0: every frame)  */
     int      readers_alive;           /* the upstream thread still running        */
     dn_mutex m;
+    int      codec;                   /* 1: frames compressed (the reader asked zstd) */
     int      ping_pending;            /* a clock request to answer (src->m)       */
     int64_t  ping_t1, ping_t2;        /* its send time (reader's clock), its arrival here */
 } Session;
@@ -1070,16 +1131,69 @@ static int send_clock_reply(Session *ss, uint64_t *seq)
     return dn_send_all(ss->s, &h, sizeof h) == 0 ? 1 : -1;
 }
 
+/** A stream's compression: its buffers, grown as needed, and its zstd context. */
+typedef struct {
+    void  *shuffled, *packed;
+    size_t cap, packed_cap;
+#ifdef DAO_NET_ZSTD
+    ZSTD_CCtx *cctx;
+#endif
+} Packer;
+
+/** The frame shuffled and compressed into p->packed: its size, or 0 to send it raw
+ * (no zstd, too small, does not compress, out of memory). */
+static size_t pack_frame(Packer *p, const void *frame, size_t bytes, size_t es)
+{
+#ifdef DAO_NET_ZSTD
+    size_t n;
+    if (bytes < MIN_COMPRESS)
+        return 0;
+    if (bytes > p->cap) {
+        size_t bound = ZSTD_compressBound(bytes);
+        void *s = realloc(p->shuffled, bytes), *k;
+        if (!s)
+            return 0;
+        p->shuffled = s;
+        k = realloc(p->packed, bound);
+        if (!k)
+            return 0;
+        p->packed = k;
+        p->cap = bytes;
+        p->packed_cap = bound;
+    }
+    if (!p->cctx && !(p->cctx = ZSTD_createCCtx()))
+        return 0;
+    shuffle_bytes((uint8_t *) p->shuffled, (const uint8_t *) frame, bytes, es);
+    n = ZSTD_compressCCtx(p->cctx, p->packed, p->packed_cap, p->shuffled, bytes, ZSTD_LEVEL);
+    return ZSTD_isError(n) || n >= bytes ? 0 : n;
+#else
+    (void) p; (void) frame; (void) bytes; (void) es;
+    return 0;
+#endif
+}
+
+static void packer_free(Packer *p)
+{
+    free(p->shuffled);
+    free(p->packed);
+#ifdef DAO_NET_ZSTD
+    ZSTD_freeCCtx(p->cctx);
+#endif
+}
+
 /** Streams a source to one reader: the newest frame each time, heartbeats when idle. */
 static void run_session(Session *ss)
 {
     Source *src = ss->src;
     uint64_t last = (uint64_t) -1, missed = (uint64_t) -1, seq = 0, meta_gen, dropped = 0;
     int64_t last_send = dn_mono_ns(), last_frame = 0, period = rate_period_ns(ss->rate);
-    size_t cap = src->bytes, nb = 0, kw_bytes;
+    size_t cap = src->bytes, nb = 0, kw_bytes, es = 1;
     void *buf = malloc(cap ? cap : 1);
     IMAGE_KEYWORD *kw_sent = NULL;
+    Packer packer;
     int ok = buf != NULL;
+
+    memset(&packer, 0, sizeof packer);
 
     dn_lock(&src->m);
     meta_gen = src->meta_gen;
@@ -1178,6 +1292,7 @@ static void run_session(Session *ss)
         dn_lock(&src->m);
         fresh = copy_frame(src, buf, &cnt, &atime) == 0;
         nb = src->bytes;
+        es = atype_size(src->img.md[0].atype);
         if (fresh && kw_bytes && memcmp(kw_sent, src->img.kw, kw_bytes) != 0) {   /* keywords changed */
             memcpy(kw_sent, src->img.kw, kw_bytes);
             ok = send_meta(ss->s, src, seq++) == 0;
@@ -1191,11 +1306,16 @@ static void run_session(Session *ss)
         if (last != (uint64_t) -1 && cnt > last + 1)
             dropped += cnt - last - 1;
         {
-            /* header, frame and trailer in one system call */
-            DaoNetHeader h = make_header(DAO_NET_FRAME, cnt == ss->echo_cnt ? DAO_NET_FLAG_ECHO : 0, cnt,
-                                         seq++, atime, nb, (uint32_t) dropped);
-            const void *parts[3] = {&h, buf, &cnt};
-            size_t lens[3] = {sizeof h, nb, sizeof cnt};
+            /* header, frame (compressed if the reader asked and it pays) and trailer in
+             * one system call */
+            size_t packed = ss->codec ? pack_frame(&packer, buf, nb, es) : 0;
+            uint32_t flags = (cnt == ss->echo_cnt ? DAO_NET_FLAG_ECHO : 0) | (packed ? DAO_NET_FLAG_ZSTD : 0);
+            DaoNetHeader h = make_header(DAO_NET_FRAME, flags, cnt, seq++, atime, packed ? packed : nb,
+                                         (uint32_t) dropped);
+            const void *parts[3] = {&h, packed ? packer.packed : buf, &cnt};
+            size_t lens[3] = {sizeof h, packed ? packed : nb, sizeof cnt};
+            if (packed)
+                h.reserved[1] = nb;                     /* the frame's bytes, once decompressed */
             ok = dn_send_parts(ss->s, parts, lens, 3) == 0;
         }
         last = cnt;
@@ -1203,6 +1323,7 @@ static void run_session(Session *ss)
     }
     if (ok)
         send_header(ss->s, DAO_NET_BYE, 0, 0, seq, 0, 0, 0);
+    packer_free(&packer);
     free(kw_sent);
     free(buf);
 }
@@ -1253,16 +1374,23 @@ static void *data_client_thread(void *arg)
         snprintf(ss->reader, sizeof ss->reader, "%s", reader);
         {
             const char *r = strstr(line, " rate=");      /* absent (an older reader): every frame */
-            if (!r || parse_rate(r + 6, &ss->rate) != 0)
+            char hz[32] = "";
+            if (r)                                      /* its own word: later fields may follow */
+                sscanf(r + 6, "%31s", hz);
+            if (!r || parse_rate(hz, &ss->rate) != 0)
                 ss->rate = 0.0;
+#ifdef DAO_NET_ZSTD
+            ss->codec = strstr(line, " codec=zstd") != NULL;   /* absent (an older reader): raw */
+#endif
         }
         dn_recv_timeout(ss->s, LINK_TIMEOUT_MS);       /* the reader's heartbeats: every second */
         dn_send_timeout(ss->s, LINK_TIMEOUT_MS);       /* a reader that stopped reading */
-        if (dn_send_str(ss->s, "OK\n") == 0) {
+        if (dn_send_str(ss->s, ss->codec ? "OK codec=zstd\n" : "OK\n") == 0) {
             if (ss->rate > 0.0)
-                logmsg(0, "%s -> %s (%s), at most %g Hz", name, reader, ss->ip, ss->rate);
+                logmsg(0, "%s -> %s (%s), at most %g Hz%s", name, reader, ss->ip, ss->rate,
+                       ss->codec ? ", compressed" : "");
             else
-                logmsg(0, "%s -> %s (%s)", name, reader, ss->ip);
+                logmsg(0, "%s -> %s (%s)%s", name, reader, ss->ip, ss->codec ? ", compressed" : "");
             ss->readers_alive = 1;
             if (dn_thread(session_upstream, ss) != 0)
                 ss->readers_alive = 0;
@@ -1375,6 +1503,13 @@ typedef struct Replica {
     int64_t  ck_offset[CLOCK_SAMPLES], ck_delay[CLOCK_SAMPLES];   /* the owner's clock replies */
     int      ck_n, ck_next, clock_ok;
     int64_t  clock_offset_ns;         /* the owner's clock minus ours, from the fastest reply */
+    int      codec;                   /* 1: the owner sends compressed frames (zstd)  */
+    size_t   elsize;                  /* bytes per element: the byte shuffle          */
+    void    *zbuf, *ubuf;             /* a compressed frame, and it decompressed       */
+    size_t   zcap, ucap;
+    void    *dctx;                    /* ZSTD_DCtx                                     */
+    uint64_t win_raw, win_wire;       /* bytes of the frames and on the wire, this window */
+    double   ratio;                   /* their ratio over the last window (1: raw)     */
     double   limit;                   /* frames a second asked of the owner (0: every frame) */
     struct Replica *next;
 } Replica;
@@ -1422,6 +1557,61 @@ static void clock_sample(Replica *r, int64_t t1, int64_t t2, int64_t t3, int64_t
             best = i;
     r->clock_offset_ns = r->ck_offset[best];
     r->clock_ok = 1;
+}
+
+/** A compressed frame's header is acceptable: the reader asked for it, the frame
+ * has the replica's size, the payload is no larger than zstd can make it. */
+static int packed_ok(const Replica *r, const DaoNetHeader *h)
+{
+#ifdef DAO_NET_ZSTD
+    return r->codec && h->reserved[1] == (uint64_t) r->bytes && h->size > 0
+           && h->size <= (uint64_t) ZSTD_compressBound(r->bytes);
+#else
+    (void) r; (void) h;
+    return 0;                                           /* never asked: an owner sending it is wrong */
+#endif
+}
+
+/** A compressed frame and its trailer, received into r->zbuf: 0, or -1. */
+static int recv_packed(Replica *r, dn_sock s, size_t packed, uint64_t *trailer)
+{
+    if (packed > r->zcap) {
+        void *z = realloc(r->zbuf, packed);
+        if (!z)
+            return -1;
+        r->zbuf = z;
+        r->zcap = packed;
+    }
+    {
+        void *parts[2] = {r->zbuf, trailer};
+        size_t lens[2] = {packed, sizeof *trailer};
+        return dn_recv_parts(s, parts, lens, 2);
+    }
+}
+
+/** r->zbuf decompressed and unshuffled into the replica: 0, or -1 (not a valid frame). */
+static int unpack_frame(Replica *r, size_t packed)
+{
+#ifdef DAO_NET_ZSTD
+    size_t n;
+    if (r->bytes > r->ucap) {
+        void *u = realloc(r->ubuf, r->bytes);
+        if (!u)
+            return -1;
+        r->ubuf = u;
+        r->ucap = r->bytes;
+    }
+    if (!r->dctx && !(r->dctx = ZSTD_createDCtx()))
+        return -1;
+    n = ZSTD_decompressDCtx((ZSTD_DCtx *) r->dctx, r->ubuf, r->bytes, r->zbuf, packed);
+    if (ZSTD_isError(n) || n != r->bytes)
+        return -1;
+    unshuffle_bytes((uint8_t *) r->img.array.V, (const uint8_t *) r->ubuf, r->bytes, r->elsize);
+    return 0;
+#else
+    (void) r; (void) packed;
+    return -1;
+#endif
 }
 
 /** The time on the owner's clock now: ours, corrected once its clock replies came. r->m held. */
@@ -1496,6 +1686,7 @@ static int replica_create(Replica *r, const DaoNetMeta *meta, const DaoNetKeywor
 #endif
     r->created = 1;
     r->bytes = (size_t) meta->nelement * (size_t) meta->elsize;
+    r->elsize = (size_t) meta->elsize;
     r->my_cnt = replica_counter(r);
     /* the watch thread's semaphore, taken now, before any reader can open the replica:
      * taken later (it drains it), the post of a write made right after the open was
@@ -1548,13 +1739,21 @@ static int replica_session(Replica *r, const char *addr, int port)
     int ever_ready = 0;
     DaoNetMeta meta;
     DaoNetKeyword *kws = NULL;
+    int want_codec = 0;
     dn_sock s = dn_connect(addr, port, 1000);
     if (s == DN_INVALID)
         return -1;
-    snprintf(line, sizeof line, "SUBSCRIBE %s %s rate=%g\n", r->name, cfg.node, r->limit);
+#ifdef DAO_NET_ZSTD
+    want_codec = compress_for(r->node, r->name);
+#endif
+    /* codec= before rate=: an older owner reads the rate up to the end of the line */
+    snprintf(line, sizeof line, "SUBSCRIBE %s %s%s rate=%g\n", r->name, cfg.node,
+             want_codec ? " codec=zstd" : "", r->limit);
     dn_recv_timeout(s, LINK_TIMEOUT_MS);
     dn_send_timeout(s, LINK_TIMEOUT_MS);
-    if (dn_send_str(s, line) != 0 || dn_recv_line(s, line, sizeof line) != 0 || strcmp(line, "OK") != 0) {
+    /* "OK", or "OK codec=zstd" when the owner compresses (an older one: plain "OK", raw frames) */
+    if (dn_send_str(s, line) != 0 || dn_recv_line(s, line, sizeof line) != 0
+        || (strcmp(line, "OK") != 0 && !(want_codec && strcmp(line, "OK codec=zstd") == 0))) {
         if (strncmp(line, "ERR", 3) == 0)
             logmsg(0, "%s: %s", r->key, line);
         dn_close(s);
@@ -1562,11 +1761,15 @@ static int replica_session(Replica *r, const char *addr, int port)
     }
     dn_lock(&r->m);
     r->s = s;
+    r->codec = strcmp(line, "OK codec=zstd") == 0;
     r->ck_n = r->ck_next = r->clock_ok = 0;            /* maybe another owner: its clock anew */
     r->win_start_ns = 0;
+    r->win_raw = r->win_wire = 0;
+    r->ratio = 0.0;
     dn_unlock(&r->m);
     for (;;) {
         DaoNetHeader h;
+        int packed;
         if (cfg.spin && dn_spin_readable(s, LINK_TIMEOUT_MS) != 1)   /* low latency: no sleep in recv */
             break;
         if (r->stop || dn_recv_all(s, &h, sizeof h) != 0 || h.magic != DAO_NET_MAGIC || h.type == DAO_NET_BYE)
@@ -1602,19 +1805,33 @@ static int replica_session(Replica *r, const char *addr, int port)
             dn_unlock(&r->m);
             continue;
         }
-        if (h.type != DAO_NET_FRAME || !r->created || h.size != r->bytes)
+        packed = h.type == DAO_NET_FRAME && (h.flags & DAO_NET_FLAG_ZSTD);
+        if (h.type != DAO_NET_FRAME || !r->created || (packed ? !packed_ok(r, &h) : h.size != r->bytes)) {
+            if (packed)
+                logmsg(0, "%s: invalid compressed frame from the owner: link dropped", r->key);
             break;
+        }
         {
             uint64_t trailer;
             volatile IMAGE_METADATA *md;
             int publish;
+            /* compressed: received aside first, the replica marked written only while
+             * it is decompressed into it */
+            if (packed && recv_packed(r, s, (size_t) h.size, &trailer) != 0)
+                break;
             dn_lock(&r->m);
             forward_local_write(r);                     /* a local write first: never lost */
             md = (volatile IMAGE_METADATA *) r->img.md;
             md[0].write = 1;
             dn_unlock(&r->m);
-            /* straight into the replica (no copy on this side), with its trailer: one call */
-            {
+            if (packed) {
+                if (unpack_frame(r, (size_t) h.size) != 0) {
+                    md[0].write = 0;
+                    logmsg(0, "%s: a compressed frame does not decompress: link dropped", r->key);
+                    break;
+                }
+            } else {
+                /* straight into the replica (no copy on this side), with its trailer: one call */
                 void *parts[2] = {r->img.array.V, &trailer};
                 size_t lens[2] = {r->bytes, sizeof trailer};
                 if (dn_recv_parts(s, parts, lens, 2) != 0) {
@@ -1635,13 +1852,17 @@ static int replica_session(Replica *r, const char *addr, int port)
                 r->my_cnt = replica_counter(r);
                 /* the rate: frames counted over a window of at least a second (an average of
                  * 1/dt is thrown far off by frames arriving in bursts, as over Wi-Fi) */
+                r->win_raw += r->bytes;
+                r->win_wire += packed ? (size_t) h.size : r->bytes;
                 if (r->win_start_ns == 0) {
                     r->win_start_ns = mono;
                     r->win_frames = 0;
                 } else if (++r->win_frames, mono - r->win_start_ns >= RATE_WINDOW_NS) {
                     r->rate_hz = (double) r->win_frames * 1e9 / (double) (mono - r->win_start_ns);
+                    r->ratio = r->win_wire ? (double) r->win_raw / (double) r->win_wire : 1.0;
                     r->win_start_ns = mono;
                     r->win_frames = 0;
+                    r->win_raw = r->win_wire = 0;
                 }
                 r->last_frame_ns = mono;
                 r->frames++;
@@ -1795,6 +2016,11 @@ static void replica_destroy(Replica *r, int remove_file)
     dn_cond_destroy(&r->c);
     dn_mutex_destroy(&r->m);
     logmsg(0, "%s: released", r->key);
+    free(r->zbuf);
+    free(r->ubuf);
+#ifdef DAO_NET_ZSTD
+    ZSTD_freeDCtx((ZSTD_DCtx *) r->dctx);
+#endif
     free(r);
 }
 
@@ -2115,11 +2341,13 @@ static void control_status(dn_sock s)
         if (r->last_frame_ns == 0 || (since > 2 * RATE_WINDOW_NS && (rate <= 0 || since > (int64_t) (3e9 / rate))))
             rate = 0.0;
         /* + the owner's clock minus ours, us, and whether it is known (0: an older owner, or not yet) */
-        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\t%g\t%lld\t%d\n", r->key,
-                 r->path, r->state == R_READY ? "up" : r->state == R_DOWN ? "down" : "connecting",
+        /* + the codec ("zstd" or "-") and the bytes of the frames over those on the wire */
+        snprintf(out, sizeof out, "REPLICA\t%s\t%s\t%s\t%llu\t%llu\t%.1f\t%lld\t%s\t%g\t%lld\t%d\t%s\t%.1f\n",
+                 r->key, r->path, r->state == R_READY ? "up" : r->state == R_DOWN ? "down" : "connecting",
                  (unsigned long long) r->frames, (unsigned long long) r->dropped, rate,
                  (long long) r->age_us, r->keep ? "keep" : "auto", r->limit,
-                 (long long) (r->clock_offset_ns / 1000), r->clock_ok);
+                 (long long) (r->clock_offset_ns / 1000), r->clock_ok, r->codec ? "zstd" : "-",
+                 r->ratio > 0 ? r->ratio : 1.0);
         dn_unlock(&r->m);
         dn_send_str(s, out);
     }
@@ -2212,6 +2440,7 @@ static void usage(void)
             "                  [--port N] [--control-port N] [--beacon-port N] [--group ADDR]\n"
             "                  [--iface ADDR] [--bind ADDR] [--peer HOST[:PORT]]... [--allow PREFIX]...\n"
             "                  [--no-multicast] [--idle SECONDS] [--rate HZ] [--rate NAME=HZ]...\n"
+            "                  [--compress zstd|none] [--compress NAME=zstd|none]...\n"
             "                  [--read-only] [--spin] [-v]\n"
             "See daoBase docs, \"Network SHMs\", or daoShmNet.py --help.\n", NETD_VERSION);
 }
@@ -2260,6 +2489,20 @@ static int parse_args(int argc, char **argv)
                 memcpy(cfg.rate_name[cfg.n_rates], v, (size_t) (eq - v));
                 cfg.rate_name[cfg.n_rates][eq - v] = '\0';
                 cfg.n_rates++;
+            } else { usage(); return -1; }
+            i++;
+        }
+        else if (strcmp(a, "--compress") == 0 && v) {  /* zstd|none, or NAME=zstd|none */
+            const char *eq = strrchr(v, '=');
+            int on;
+            if (!eq) {
+                if ((on = parse_codec(v)) < 0) { usage(); return -1; }
+                cfg.compress = on;
+            } else if (cfg.n_comps < MAX_LIST && eq > v && (size_t) (eq - v) < sizeof cfg.comp_name[0]
+                       && (on = parse_codec(eq + 1)) >= 0) {
+                memcpy(cfg.comp_name[cfg.n_comps], v, (size_t) (eq - v));
+                cfg.comp_name[cfg.n_comps][eq - v] = '\0';
+                cfg.comp_on[cfg.n_comps++] = on;
             } else { usage(); return -1; }
             i++;
         }
@@ -2330,6 +2573,18 @@ int main(int argc, char **argv)
     logmsg(0, "domain %s, SHMs in %s, data port %d, control 127.0.0.1:%d, discovery %s",
            cfg.domain, cfg.dir, cfg.data_port, cfg.control_port,
            cfg.multicast ? cfg.group : "off (listed peers)");
+    {
+        int i, asked = cfg.compress;
+        for (i = 0; i < cfg.n_comps; i++)
+            asked |= cfg.comp_on[i];
+#ifdef DAO_NET_ZSTD
+        logmsg(0, "compression: zstd %s (served to readers asking; replicas here: %s)", ZSTD_versionString(),
+               asked ? (cfg.compress ? "all" : "some, --compress NAME") : "none asked");
+#else
+        if (asked)
+            logmsg(0, "--compress: this daoShmNetd was built without zstd: frames received raw");
+#endif
+    }
     if (dn_thread(discovery_thread, NULL) != 0 || dn_thread(data_listener, &data_l) != 0
         || dn_thread(janitor_thread, NULL) != 0) {
         fprintf(stderr, "daoShmNetd: cannot start its threads\n");

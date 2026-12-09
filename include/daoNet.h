@@ -106,6 +106,12 @@ enum {
                                      heartbeat carries its send time t1 in atime_ns (0: no reply
                                      wanted); an older owner ignores it, an older reader ignores
                                      the reply */
+#define DAO_NET_FLAG_ZSTD  4u   /**< FRAME: the payload is the frame byte-shuffled (byte k of
+                                     every element, then byte k+1..., element size from META)
+                                     and compressed by zstd; reserved[1] = the frame's bytes.
+                                     Only to a reader whose SUBSCRIBE asked "codec=zstd" and was
+                                     answered "OK codec=zstd"; a frame that does not compress
+                                     still goes raw (no flag) */
 
 typedef struct {
     uint32_t magic;       /**< DAO_NET_MAGIC                                           */

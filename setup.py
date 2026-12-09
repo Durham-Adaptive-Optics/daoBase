@@ -35,6 +35,31 @@ def version():
         return re.search(r"^VERSION\s*=\s*'([^']+)'", f.read(), re.M).group(1)
 
 
+def zstd_flags(cc):
+    """the compiler and linker flags of libzstd when a program builds with it (daoShmNetd
+    --compress), else None. pkg-config first (Homebrew, conda), else the default paths."""
+    if os.environ.get('DAO_WITHOUT_ZSTD'):
+        return None
+    candidates = []
+    try:
+        out = subprocess.run(['pkg-config', '--cflags', '--libs', 'libzstd'], capture_output=True, text=True)
+        if out.returncode == 0:
+            candidates.append(shlex.split(out.stdout))
+    except OSError:
+        pass
+    candidates.append(['-lzstd'])
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, 'z.c')
+        with open(src, 'w') as f:
+            f.write('#include <zstd.h>\nint main(void) { return ZSTD_versionNumber() == 0; }\n')
+        for flags in candidates:
+            if subprocess.run(cc + [src, '-o', os.path.join(tmp, 'z')] + flags,
+                              capture_output=True).returncode == 0:
+                return flags
+    return None
+
+
 def cuda_include():
     """the CUDA include folder when cuda.h is found (GPU SHMs), else None"""
     if platform.system() != 'Linux' or os.environ.get('DAO_WITHOUT_GPU'):
@@ -111,8 +136,12 @@ class build_dao(Command):
         os.makedirs(BIN_DIR, exist_ok=True)
         # the network SHM service, with the sources of libdao in it rather than linked to
         # the libdao of site-packages: the program of bin/ needs no library path
+        zstd = zstd_flags(cc)
+        self.announce(f'daoShmNetd compression (libzstd): {"yes" if zstd is not None else "no"}', level=2)
+        netd_flags = ['-DDAO_NET_ZSTD'] + zstd if zstd is not None else []
         cmd = cc + cflags + [os.path.join(HERE, 'src', 'c', s) for s in ['daoShmNetd.c'] + sources] \
-            + ['-o', os.path.join(BIN_DIR, 'daoShmNetd')] + libs + shlex.split(os.environ.get('LDFLAGS', ''))
+            + ['-o', os.path.join(BIN_DIR, 'daoShmNetd')] + netd_flags + libs \
+            + shlex.split(os.environ.get('LDFLAGS', ''))
         self.announce(' '.join(cmd), level=2)
         subprocess.check_call(cmd)
         if system == 'Linux':

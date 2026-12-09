@@ -16,7 +16,9 @@ usual name ("/tmp/dm1Cmd.im.shm") -- nothing else to do. NAME may name the machi
 --domain (only services of a domain see each other), --peer HOST (without multicast),
 --allow PREFIX, --read-only, --idle SECONDS, --rate HZ (the frames a second a replica
 here receives: 25 by default; 0: every frame, for a machine running control loops),
---rate NAME=HZ (one SHM: "wfsImage=0", "rtc1:wfs*=100"; repeatable), ...
+--rate NAME=HZ (one SHM: "wfsImage=0", "rtc1:wfs*=100"; repeatable), --compress zstd
+(frames compressed by their owner, lossless: for a slow link such as Wi-Fi),
+--compress NAME=zstd|none (one SHM, as --rate NAME=HZ), ...
 See daoBase docs, "Network SHMs".
 """
 import argparse
@@ -67,11 +69,14 @@ def cmd_status(a, extra):
         def clock(r):                   # the owner's clock minus ours; '?': AGE not corrected
             c = r.get('clock_offset_us')
             return '?' if c is None else f"{c / 1000:+.1f} ms"
+        def codec(r):                   # 'zstd x12.3': compressed, frame bytes over wire bytes
+            return f"{r['codec']} x{r['ratio']:.1f}" if r.get('codec') else '-'
         _table([(r['shm'], r['link'], r['frames'], r['dropped'], f"{r['rate_hz']:.1f}",
                  f"{r['limit_hz']:g}" if r['limit_hz'] else 'all', f"{r['age_us'] / 1000:.1f} ms", clock(r),
-                 r['mode'], r['path'])
+                 codec(r), r['mode'], r['path'])
                 for r in st['replicas']],
-               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'LIMIT HZ', 'AGE', 'CLOCK', 'MODE', 'PATH'])
+               ['REPLICA', 'LINK', 'FRAMES', 'SKIPPED', 'RATE HZ', 'LIMIT HZ', 'AGE', 'CLOCK', 'CODEC', 'MODE',
+                'PATH'])
     if st['sources']:
         print()
         _table([(s['shm'], s['readers'], s['counter']) for s in st['sources']],

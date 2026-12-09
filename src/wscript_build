@@ -78,7 +78,8 @@ if platform.system() != "Windows":
 		includes = '../include',
 		cflags = ['-Wall', '-Wextra', '-O2', '-pthread'],
 		ldflags = ['-pthread'],
-		use = ['dao'],
+		defines = ['DAO_NET_ZSTD'] if bld.env.HAVE_ZSTD else [],   # --compress (libzstd, optional)
+		use = ['dao'] + (['ZSTD'] if bld.env.HAVE_ZSTD else []),
 		rpath = [bld.env.LIBDIR],       # finds the installed libdao by itself: systemd, launchd
 		target = 'daoShmNetd')
 

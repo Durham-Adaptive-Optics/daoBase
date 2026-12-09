@@ -129,6 +129,36 @@ prefix ending with ``*`` (quote it in a shell). The first that matches wins, els
 ``--rate HZ``. ``daoShmNet.py status`` shows each replica's limit (``LIMIT HZ``, ``all``
 for 0) and the rate it receives.
 
+Compression
+^^^^^^^^^^^
+
+Over a slow link (Wi-Fi: about 30 MB/s in practice) big frames do not keep up: a
+1464 × 1464 uint16 camera (4.3 MB) arrives at 4–5 Hz. The reading machine's service can
+ask the owners to compress the frames it receives, lossless:
+
+.. code-block:: bash
+
+   daoShmNet.py start --compress zstd                  # every replica here
+   daoShmNet.py start --compress 'sci*=zstd' --compress 'wfs*=zstd'
+
+``--compress NAME=zstd|none`` matches as ``--rate NAME=HZ`` (first match wins, else
+``--compress``). The owner byte-shuffles each frame (byte 0 of every pixel, then byte 1:
+the high bytes of an image vary little) and compresses it with zstd level 1, then the
+reader decompresses it straight into its replica: the values are exact. A frame that does
+not compress (noise in floats), or smaller than 4 kB, goes raw. ``daoShmNet.py status``
+shows the codec and the ratio of the frame bytes to the bytes sent (``CODEC zstd x2.4``).
+
+What it gives depends on the images: camera frames with read noise, about ×2–4;
+mostly dark frames (a simulated PSF, a masked pupil) ×50 or more. What it costs: the
+owner compresses each frame for each compressed reader, about 1 ms per 4 MB of frame on
+one core, outside the loop CPUs (start the service so), and the reader decompresses it.
+On a wired 1–10 Gb/s network, raw frames are faster: compress for slow links only.
+
+Compression needs ``libzstd`` when daoBase is built (``waf configure`` and the pip
+install find it, else build without it: ``daoShmNetd compression (libzstd): no``). A
+service without it, or older, receives and serves raw frames: mixed versions work, the
+codec is negotiated per stream (``SUBSCRIBE ... codec=zstd``, answered ``OK codec=zstd``).
+
 Writing
 ^^^^^^^
 
@@ -147,7 +177,7 @@ The service, from Python and the command line
    daoShmNet.py start [options]     # the service, in the background (options: below)
    daoShmNet.py stop
    daoShmNet.py ls                  # every SHM of the network
-   daoShmNet.py status              # peers, replicas (link, frames, skipped, rate, age, clock), streams
+   daoShmNet.py status              # peers, replicas (link, frames, skipped, rate, age, clock, codec), streams
    daoShmNet.py want NAME [--keep]  # replicate NAME here now; --keep: even when unused
    daoShmNet.py release NAME        # stop replicating NAME here
    daoShmNet.py ping
@@ -213,6 +243,13 @@ The service
    * - ``--rate NAME=HZ``
      -
      - the same for one SHM (``wfsImage=0``, ``rtc1:dm*=100``; repeatable)
+   * - ``--compress zstd|none``
+     - none
+     - the frames a replica here receives compressed by their owner (lossless; see
+       `Compression`_)
+   * - ``--compress NAME=zstd|none``
+     -
+     - the same for one SHM (``sciIm=zstd``, ``rtc1:wfs*=zstd``; repeatable)
    * - ``--spin``
      -
      - low latency: the streams poll instead of sleeping (see `Performance`_)
@@ -544,13 +581,18 @@ Version 1, integers little-endian; the structures are in ``include/daoNet.h``.
 
   * ``CATALOG`` → ``NODE <node> <version> <domain>``, lines ``SHM <name> <naxis> <s0>
     <s1> <s2> <atype> <nbkw> <fifo> <gpu>``, ``END``; closed.
-  * ``SUBSCRIBE <name> <node> [rate=<Hz>]`` → ``OK`` (or ``ERR <why>``), then binary
+  * ``SUBSCRIBE <name> <node> [codec=zstd] [rate=<Hz>]`` → ``OK`` (``OK codec=zstd``
+    when the owner compresses; or ``ERR <why>``), then binary
     messages (at most ``rate`` FRAMEs a second, the newest each time; absent or 0: all) both
     ways, each a 64-byte ``DaoNetHeader`` (magic ``DNET``, version, type, flags,
     dropped, counter, sequence, write time, payload size) and its payload:
     ``META`` (``DaoNetMeta``: name, shape, type; then the keywords, ``DaoNetKeyword``),
     ``FRAME`` (the frame, then a uint64 trailer: the counter after the copy, equal to
-    the header's), ``WRITE`` (a frame to write into the source), ``HEARTBEAT``, ``BYE``.
+    the header's; flag ``ZSTD``: the frame byte-shuffled and compressed, ``reserved[1]``
+    its size once decompressed), ``WRITE`` (a frame to write into the source, raw),
+    ``HEARTBEAT`` (from the reader: its send time, a clock request; flag ``TIME`` from the
+    owner: the reply, NTP's times), ``BYE``. ``rate=`` comes last: older owners read it to
+    the end of the line.
 
 * **Control port** (TCP, 127.0.0.1): ``WANT <name> [ms]``, ``KEEP <name> [ms]`` →
   ``OK <path>`` / ``ERR <why>``; ``RELEASE <name>``; ``LIST``; ``STATUS``; ``PING``;
