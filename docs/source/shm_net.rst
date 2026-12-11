@@ -79,6 +79,11 @@ C ``daoShmOpen``, and every binding built on them). What counts is the SHM's nam
 * The replica is created in the service's SHM directory (``/tmp``) with the same name,
   so the program's own path works. The first open waits for the replica's first frame
   (a few ms; ``DAO_NET_TIMEOUT_MS``, default 5000).
+* **Replicas exist only while used**: before its first open, an SHM of another machine
+  is not in ``/tmp``, only in ``daoShmNet.py ls``. Its file appears at the first open and
+  is removed ``--idle`` seconds (30) after the last process unmaps it. A tool that lists
+  ``/tmp/*.im.shm`` sees only this machine's SHMs: list the network with ``daoNet.ls()``,
+  or keep a replica with ``daoShmNet.py want NAME --keep``.
 
 Reading
 ^^^^^^^
