@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# daoShmNetdService - install daoShmNetd (network SHMs) as a service of this user:
+# systemd on Linux, launchd on macOS. It then starts at log-in (and, on Linux, at
+# boot if you want), and is restarted if it crashes.
+#
+# Usage: daoShmNetdService [install] [-y] [--dry-run] [-- daoShmNetd options...]
+#        daoShmNetdService uninstall [-y]
+#        daoShmNetdService status          is it installed, running; the commands to use
+#
+#   -y, --yes     answer yes to every question
+#   --dry-run     show what would be done, change nothing
+#   -- OPTIONS    the options of daoShmNetd, e.g. -- --domain myInstrument --rate 0
+#                 (daoShmNetd --help); without them, it asks for them
+#
+# Run it as the user who runs the dao programs, not as root: the service creates
+# the replicas of other machines' SHMs, which must belong to that user.
+# See daoBase docs, "Network SHMs", "Starting the service".
+
+set -u
+
+NAME=daoShmNetd
+LABEL=org.dao.shmnetd                                   # launchd
+YES=0
+DRY=0
+ACTION=install
+OPTS=()
+HAVE_OPTS=0
+
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        install|uninstall|status) ACTION=$1 ;;
+        -y|--yes) YES=1 ;;
+        --dry-run) DRY=1 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; OPTS=("$@"); HAVE_OPTS=1; break ;;
+        *) echo "daoShmNetdService: unknown argument '$1' (daoShmNetd options go after --)" >&2
+           usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+OS=$(uname -s)
+UID_NUM=$(id -u)
+if [ "$OS" = Linux ]; then
+    UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    UNIT="$UNIT_DIR/$NAME.service"
+elif [ "$OS" = Darwin ]; then
+    UNIT_DIR="$HOME/Library/LaunchAgents"
+    UNIT="$UNIT_DIR/$LABEL.plist"
+    LOG="$HOME/Library/Logs/$NAME.log"
+else
+    echo "daoShmNetdService: $OS is not supported (Linux: systemd, macOS: launchd)." >&2
+    echo "On Windows: schtasks /Create /SC ONLOGON /TN daoShmNetd /TR \"C:\\path\\to\\daoShmNetd.exe\"" >&2
+    exit 1
+fi
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+run()  {                                                # a command, shown; not run in --dry-run
+    printf '   $ %s\n' "$*"
+    [ "$DRY" = 1 ] && return 0
+    "$@"
+}
+ask() {                                                 # ask "question" default(y|n) -> 0 for yes
+    local q=$1 def=$2 hint reply
+    [ "$def" = y ] && hint='[Y/n]' || hint='[y/N]'
+    if [ "$YES" = 1 ]; then
+        printf '%s %s y (-y)\n' "$q" "$hint"
+        return 0
+    fi
+    if [ ! -t 0 ]; then                                 # nobody to ask: nothing done unasked
+        printf '%s %s\n' "$q" "$hint"
+        echo "daoShmNetdService: no terminal to answer on: run it in a terminal, or with -y" >&2
+        exit 1
+    fi
+    read -r -p "$q $hint " reply
+    reply=${reply:-$def}
+    case "$reply" in [yY]*) return 0 ;; *) return 1 ;; esac
+}
+
+control_port() {                                        # the --control-port of OPTS, or 7709
+    local i
+    for ((i = 0; i < ${#OPTS[@]}; i++)); do
+        if [ "${OPTS[$i]}" = --control-port ] && [ $((i + 1)) -lt ${#OPTS[@]} ]; then
+            echo "${OPTS[$((i + 1))]}"; return
+        fi
+    done
+    echo "${DAO_NET_CONTROL:-7709}"
+}
+
+service_request() {                                     # send a line to the local service; its answer
+    local port=$1 line=$2 reply=''
+    exec 3<>"/dev/tcp/127.0.0.1/$port" 2>/dev/null || return 1
+    printf '%s\n' "$line" >&3
+    IFS= read -r -t 3 reply <&3
+    exec 3>&- 3<&-
+    printf '%s\n' "$reply"
+}
+
+installed_state() {                                     # "running", "stopped" or "not installed"
+    if [ ! -f "$UNIT" ]; then echo "not installed"; return; fi
+    if [ "$OS" = Linux ]; then
+        systemctl --user is-active --quiet "$NAME" 2>/dev/null && echo running || echo stopped
+    else
+        launchctl print "gui/$UID_NUM/$LABEL" 2>/dev/null | grep -q 'state = running' && echo running || echo stopped
+    fi
+}
+
+commands() {
+    say "How to use it:"
+    if [ "$OS" = Linux ]; then
+        cat <<EOF
+   systemctl --user status $NAME            running? its last log lines
+   systemctl --user start $NAME             start it
+   systemctl --user stop $NAME              stop it (until the next start or log-in)
+   systemctl --user restart $NAME           after an upgrade (waf install), or new options
+   systemctl --user enable $NAME            start it at each log-in (disable: no more)
+   journalctl --user -u $NAME -f            its log
+   sudo loginctl enable-linger $USER        start it at boot, before anyone logs in
+                                            (disable-linger: only while you are logged in)
+   daoShmNet.py status                      what it sees: machines, replicas, streams
+   edit $UNIT, then:
+       systemctl --user daemon-reload && systemctl --user restart $NAME     (new options)
+   daoShmNetdService uninstall              remove the service
+EOF
+    else
+        cat <<EOF
+   launchctl print gui/$UID_NUM/$LABEL | grep state     running?
+   launchctl bootstrap gui/$UID_NUM $UNIT    load it: starts now and at each log-in
+   launchctl bootout gui/$UID_NUM/$LABEL     unload it: stops it, not started at log-in
+   launchctl kickstart -k gui/$UID_NUM/$LABEL   restart it (after an upgrade: waf install)
+   daoShmNet.py stop                         stop it until the next log-in (a clean stop is
+                                             not restarted; a crash is)
+   tail -f $LOG                              its log
+   daoShmNet.py status                       what it sees: machines, replicas, streams
+   edit $UNIT, then bootout and bootstrap    (new options)
+   daoShmNetdService uninstall               remove the service
+EOF
+    fi
+}
+
+# ---------------------------------------------------------------- status
+if [ "$ACTION" = status ]; then
+    say "$NAME service ($([ "$OS" = Linux ] && echo systemd || echo launchd)): $(installed_state)"
+    [ -f "$UNIT" ] && say "file: $UNIT"
+    reply=$(service_request "$(control_port)" PING 2>/dev/null)
+    case "$reply" in OK*) say "a $NAME answers on 127.0.0.1:$(control_port): ${reply#OK }" ;;
+                     *) say "no $NAME answers on 127.0.0.1:$(control_port)" ;; esac
+    say ""
+    commands
+    exit 0
+fi
+
+# ---------------------------------------------------------------- uninstall
+if [ "$ACTION" = uninstall ]; then
+    if [ ! -f "$UNIT" ]; then
+        say "$NAME is not installed as a service ($UNIT: none)."
+        exit 0
+    fi
+    ask "Stop $NAME and remove its service ($UNIT)?" y || exit 0
+    if [ "$OS" = Linux ]; then
+        run systemctl --user disable --now "$NAME"
+        run rm -f "$UNIT"
+        run systemctl --user daemon-reload
+        if loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+            say "   (lingering stays on for $USER: other user services may need it;"
+            say "    sudo loginctl disable-linger $USER to turn it off)"
+        fi
+    else
+        run launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null
+        run rm -f "$UNIT"
+    fi
+    say "Removed. $NAME runs no more; daoShmNet.py start runs it by hand."
+    exit 0
+fi
+
+# ---------------------------------------------------------------- install
+if [ "$UID_NUM" = 0 ]; then
+    echo "daoShmNetdService: run it as the user who runs the dao programs, not as root:" >&2
+    echo "the service creates the replicas of other machines' SHMs, which must belong to that user." >&2
+    exit 1
+fi
+
+step "The program"
+EXE=""
+if [ -n "${DAOROOT:-}" ] && [ -x "$DAOROOT/bin/$NAME" ]; then
+    EXE="$DAOROOT/bin/$NAME"
+elif command -v "$NAME" >/dev/null 2>&1; then
+    EXE=$(command -v "$NAME")
+fi
+if [ -z "$EXE" ]; then
+    echo "daoShmNetdService: $NAME not found (in \$DAOROOT/bin, nor on the PATH): install daoBase first" >&2
+    echo "(waf configure --prefix=\$DAOROOT && waf && waf install)." >&2
+    exit 1
+fi
+EXE=$(cd "$(dirname "$EXE")" && pwd)/$(basename "$EXE")
+say "   $EXE"
+# a service gets no shell environment: the program must find libdao by itself
+if VERSION=$(env -i "$EXE" --version 2>&1); then
+    say "   $VERSION; it starts without any environment, as a service does"
+else
+    say "   it does not start without the shell's environment (a service has none):"
+    say "   $VERSION"
+    say "   Rebuild and install daoBase (waf && waf install): $NAME is now built with the"
+    say "   path of libdao in it."
+    ask "Install the service anyway (it may fail to start)?" n || exit 1
+fi
+
+step "Its options"
+if [ "$HAVE_OPTS" = 0 ] && [ "$YES" = 0 ] && [ -t 0 ]; then
+    say "   daoShmNetd --help lists them. Common ones:"
+    say "     --domain NAME     the machines of one instrument (default: dao)"
+    say "     --rate HZ         frames a second a replica here receives (default 25; 0: every"
+    say "                       frame, for a machine running control loops)"
+    say "     --rate NAME=HZ    the same for one SHM (repeatable)"
+    say "     --peer HOST       another machine, if the network does not pass multicast"
+    read -r -p "   Options (empty: the defaults): " line
+    # shellcheck disable=SC2206
+    OPTS=($line)
+fi
+if [ ${#OPTS[@]} -gt 0 ]; then
+    if [ "$DRY" = 0 ] && ! "$EXE" "${OPTS[@]}" --version >/dev/null 2>&1; then
+        echo "daoShmNetdService: daoShmNetd refuses these options: ${OPTS[*]}" >&2
+        "$EXE" "${OPTS[@]}" --version 2>&1 | head -3 >&2
+        exit 1
+    fi
+    say "   ${OPTS[*]}"
+else
+    say "   none: domain dao (\$DAO_NET_DOMAIN is not seen by a service), 25 Hz, multicast discovery"
+fi
+
+step "A $NAME already running"
+PORT=$(control_port)
+reply=$(service_request "$PORT" PING 2>/dev/null)
+STATE=$(installed_state)
+case "$reply" in
+    OK*)
+        if [ "$STATE" = running ]; then
+            say "   the service runs it already: it is restarted with the new file below"
+        else
+            say "   one answers on 127.0.0.1:$PORT (${reply#OK }), started by hand"
+            if ask "   Stop it, so that the service takes over?" y; then
+                printf '   $ (127.0.0.1:%s) QUIT\n' "$PORT"
+                [ "$DRY" = 1 ] || { service_request "$PORT" QUIT >/dev/null; sleep 1; }
+            else
+                say "   kept: the service will not start while it runs (its port is taken)"
+            fi
+        fi ;;
+    *) say "   none" ;;
+esac
+
+step "The service file"
+NEW=$(mktemp)
+trap 'rm -f "$NEW"' EXIT
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+if [ "$OS" = Linux ]; then
+    {
+        printf '# written by daoShmNetdService: the network SHMs of this user (daoBase)\n'
+        printf '[Unit]\nDescription=dao network SHMs (daoShmNetd)\n'
+        printf 'After=network-online.target\nWants=network-online.target\n\n'
+        printf '[Service]\nExecStart=%s' "$EXE"
+        for o in "${OPTS[@]+"${OPTS[@]}"}"; do
+            case "$o" in *[[:space:]]*) printf ' "%s"' "$o" ;; *) printf ' %s' "$o" ;; esac
+        done
+        printf '\n# a clean stop (systemctl stop, daoShmNet.py stop) stays stopped; a crash restarts\n'
+        printf 'Restart=on-failure\nRestartSec=2\n\n'
+        printf '[Install]\nWantedBy=default.target\n'
+    } > "$NEW"
+else
+    {
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+        printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        printf '<!-- written by daoShmNetdService: the network SHMs of this user (daoBase) -->\n'
+        printf '<plist version="1.0">\n<dict>\n'
+        printf '  <key>Label</key><string>%s</string>\n' "$LABEL"
+        printf '  <key>ProgramArguments</key>\n  <array>\n    <string>%s</string>\n' "$(xml "$EXE")"
+        for o in "${OPTS[@]+"${OPTS[@]}"}"; do printf '    <string>%s</string>\n' "$(xml "$o")"; done
+        printf '  </array>\n  <key>RunAtLoad</key><true/>\n'
+        printf '  <!-- a clean stop (daoShmNet.py stop) stays stopped; a crash restarts -->\n'
+        printf '  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n'
+        printf '  <key>StandardOutPath</key><string>%s</string>\n' "$(xml "$LOG")"
+        printf '  <key>StandardErrorPath</key><string>%s</string>\n' "$(xml "$LOG")"
+        printf '</dict>\n</plist>\n'
+    } > "$NEW"
+fi
+sed 's/^/   | /' "$NEW"
+if [ -f "$UNIT" ] && cmp -s "$NEW" "$UNIT"; then
+    say "   $UNIT: already this one"
+else
+    if [ -f "$UNIT" ]; then
+        say "   $UNIT exists, different:"
+        diff "$UNIT" "$NEW" | sed 's/^/     /'
+        ask "Replace it?" y || exit 0
+    else
+        ask "Write it to $UNIT?" y || exit 0
+    fi
+    run mkdir -p "$UNIT_DIR"
+    run cp "$NEW" "$UNIT"
+fi
+
+step "Starting it"
+if [ "$OS" = Linux ]; then
+    run systemctl --user daemon-reload
+    if ask "Start $NAME now, and at each log-in?" y; then
+        run systemctl --user enable "$NAME"
+        run systemctl --user restart "$NAME"
+        if loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+            say "   at boot too: lingering is on for $USER"
+        elif ask "Also start it at boot, before anyone logs in (sudo loginctl enable-linger $USER)?" y; then
+            run sudo loginctl enable-linger "$USER" || say "   failed: run it later, as a user who may sudo"
+        else
+            say "   it runs while $USER is logged in"
+        fi
+    else
+        say "   installed, not started: systemctl --user enable --now $NAME"
+    fi
+else
+    if ask "Start $NAME now, and at each log-in?" y; then
+        run launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null
+        run launchctl bootstrap "gui/$UID_NUM" "$UNIT"
+    else
+        say "   installed, not loaded: launchctl bootstrap gui/$UID_NUM $UNIT"
+    fi
+fi
+
+if [ "$DRY" = 0 ]; then
+    sleep 1
+    step "Check"
+    say "   service: $(installed_state)"
+    reply=$(service_request "$PORT" PING 2>/dev/null)
+    case "$reply" in OK*) say "   $NAME answers: ${reply#OK }" ;;
+                     *) say "   $NAME does not answer yet: see its log (below)" ;; esac
+fi
+say ""
+commands

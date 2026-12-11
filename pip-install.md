@@ -7,7 +7,8 @@ on Linux (x86_64 and arm64), macOS and Windows.
 - **What you get:**
   - the Python modules (`dao`, `daoShm`, `daoLog`, ...);
   - `libdao`, built on your machine;
-  - the apps `daoServer.py` and `daoShmSem.py`;
+  - the apps `daoServer.py`, `daoShmSem.py` and `daoShmNet.py`;
+  - `daoShmNetd`, the service of the network SHMs (section 7);
   - on Linux, `daoGpuShmd`, for GPU SHMs.
 - **What you don't get:** the C++ library, the headers, the C tools and the
   other language bindings. For those, use the waf install (`./install.sh`, see
@@ -15,9 +16,6 @@ on Linux (x86_64 and arm64), macOS and Windows.
 
 A SHM created by a pip install can be read by a waf install, and the other way
 around.
-
-> Until the `pip-install` branch is merged, replace `@main` with
-> `@pip-install` in the commands below.
 
 ## 1. Prerequisites
 
@@ -29,7 +27,7 @@ Python 3 with `venv`.
 Debian or Ubuntu:
 
 ```bash
-sudo apt install build-essential git python3 python3-venv
+sudo apt install build-essential git python3 python3-venv libzstd-dev    # libzstd: optional, daoShmNetd --compress
 ```
 
 Fedora, Rocky or RHEL:
@@ -178,6 +176,7 @@ finish:
 - it creates a new venv and installs the clone into it;
 - it checks the installed files and `python -m daobase`;
 - it runs SHM round trips;
+- it shares a SHM between two `daoShmNetd` of its own, as two machines would;
 - on Linux with GPU support, it tests a GPU SHM with a `daoGpuShmd` of its own.
 
 It removes everything it created at the end. From a clone of daoBase:
@@ -195,10 +194,10 @@ These are the results of the tests made so far:
 
 | Platform | Result | Skipped |
 |---|---|---|
-| Linux x86_64, with a GPU | 20 passed | none |
-| Linux arm64 | 17 passed | GPU (no CUDA) |
-| macOS | 16 passed | GPU |
-| Windows, Python 3.13 and 3.14 | 15 passed | GPU, and the waf environment check |
+| Linux x86_64, with a GPU | 23 passed | none |
+| Linux arm64 | 17 passed, before the network SHMs (expected now: 20) | GPU (no CUDA) |
+| macOS | 16 passed, before the network SHMs (expected now: 19) | GPU |
+| Windows, Python 3.13 and 3.14 | 15 passed, before the network SHMs (expected now: 18) | GPU, and the waf environment check |
 
 The check "python -m daobase detects the waf environment of this terminal"
 runs only when the terminal has a waf install (`DAOROOT` set). When it runs,
@@ -218,7 +217,34 @@ waf variables on purpose, and the other checks run without them.
 - To build without GPU support, set `DAO_WITHOUT_GPU=1` when you run
   `pip install`.
 
-## 7. Troubleshooting
+## 7. Network SHMs
+
+`daoShmNetd` makes the SHMs of other machines local. Each machine runs one; a
+SHM of another machine then opens by its name, as a local one (a copy with the
+same name, kept up to date by the service). See the daoBase docs, "Network SHMs".
+
+```bash
+daoShmNet.py start          # on each machine
+daoShmNet.py ls             # every SHM of the network
+python -c "import dao; print(dao.shm('rtc1:dm1Cmd').get_data())"   # the SHM dm1Cmd of machine rtc1
+```
+
+- `daoShmNetd` of the pip install has libdao built in: it needs nothing beyond
+  the system's C library.
+- A copy receives at most 25 frames a second by default (a smooth display). The
+  service sets it: `daoShmNet.py start --rate 0` for every frame (a machine running
+  control loops), or `--rate NAME=HZ` for one SHM.
+- Over a slow link (Wi-Fi), `daoShmNet.py start --compress zstd` on the reading
+  machine has the owners compress the frames it receives (lossless). The build
+  uses libzstd when it finds it (`libzstd-dev`, `brew install zstd`); without it,
+  frames go raw.
+- Run the service as the user who runs the dao programs, not as root: the copies
+  belong to that user.
+- A service of a pip install and one of a waf install work together.
+- The machines need TCP 7710 and UDP 7711 open between them.
+- `python -m daobase` shows which `daoShmNetd` would start, and whether one runs.
+
+## 8. Troubleshooting
 
 | What you see | What to do |
 |---|---|

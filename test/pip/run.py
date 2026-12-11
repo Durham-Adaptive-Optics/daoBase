@@ -92,7 +92,8 @@ def main():
     sp = run([py, '-c', "import sysconfig; print(sysconfig.get_path('purelib'))"], env, tmp)[1].strip()
     for f in ('daobase/' + LIBDAO, 'daobase/__main__.py', 'dao.py', 'daoShm.py'):
         check(os.path.isfile(os.path.join(sp, f)), f'installed {f}')
-    for f in ['daoServer.py', 'daoShmSem.py'] + (['daoGpuShmd'] if LINUX else []):
+    netd = 'daoShmNetd.exe' if sys.platform == 'win32' else 'daoShmNetd'
+    for f in ['daoServer.py', 'daoShmSem.py', 'daoShmNet.py', netd] + (['daoGpuShmd'] if LINUX else []):
         check(os.path.isfile(os.path.join(bindir, f)), f'installed {os.path.basename(bindir)}/{f}')
 
     print('== 3. python -m daobase')
@@ -135,7 +136,64 @@ assert list(r1.get_data().ravel()) == [0, 10, 20, 30, 40] and r1.get_data().dtyp
 '''], env, tmp)
     check(status == 0, '2-D float32 and 1-D int16 round trip', out)
 
-    print('== 5. GPU SHM')
+    print('== 5. network SHM')
+    # two services on this machine, as two machines (A owns the SHM, B replicates it),
+    # on ports of their own: a daoShmNetd already running here is not used nor touched
+    status, out = run([py, '-c', f'''
+import os, random, subprocess, sys, time
+import numpy as np
+import daoNet, daoShm
+exe = daoNet.service_executable()
+assert os.path.realpath(os.path.dirname(exe)) == os.path.realpath({bindir!r}), exe
+base = random.randint(20000, 30000)
+dirs = {{n: os.path.join({tmp!r}, 'net' + n) for n in 'AB'}}
+ports = {{'A': base, 'B': base + 10}}
+procs = []
+try:
+    for n, peer in (('A', 'B'), ('B', 'A')):
+        os.makedirs(dirs[n])
+        log = open(os.path.join({tmp!r}, 'daoShmNetd' + n + '.log'), 'w')
+        procs.append(subprocess.Popen([exe, '--name', 'pipNode' + n, '--domain', 'pipTest%d' % base,
+            '--dir', dirs[n], '--port', str(ports[n]), '--control-port', str(ports[n] + 1),
+            '--beacon-port', str(ports[n] + 5), '--no-multicast', '--peer', '127.0.0.1:%d' % ports[peer]],
+            stdout=log, stderr=subprocess.STDOUT))
+        t0 = time.monotonic()
+        while not daoNet.running(ports[n] + 1):
+            assert procs[-1].poll() is None and time.monotonic() - t0 < 10, 'daoShmNetd ' + n + ' does not start'
+            time.sleep(0.05)
+    src = daoShm.shm(os.path.join(dirs['A'], 'pipNet.im.shm'), np.arange(6, dtype=np.float32))
+    os.environ['DAO_NET_CONTROL'] = str(ports['B'] + 1)      # this process: on "machine B"
+    t0 = time.monotonic()
+    while not any(x['name'] == 'pipNet' and x['node'] == 'pipNodeA' for x in daoNet.ls()):
+        assert time.monotonic() - t0 < 10, 'pipNet never listed on B'
+        time.sleep(0.1)
+    r = daoShm.shm('pipNodeA:pipNet')                        # opened by name, as a local SHM
+    assert np.array_equal(r.get_data(), np.arange(6)), r.get_data()
+    src.set_data(np.full(6, 7, np.float32))                  # A writes: B sees it
+    t0 = time.monotonic()
+    while daoNet.keywords(r)['NET_SRC_CNT'] != src.get_counter():
+        assert time.monotonic() - t0 < 5, 'the write of A never reached B'
+        time.sleep(0.02)
+    assert np.array_equal(r.get_data(), np.full(6, 7)), r.get_data()
+    r.set_data(np.full(6, 9, np.float32))                    # B writes: it goes to A
+    t0 = time.monotonic()
+    while not np.array_equal(src.get_data(), np.full(6, 9)):
+        assert time.monotonic() - t0 < 5, 'the write of B never reached A'
+        time.sleep(0.02)
+finally:
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+print('network ok')
+'''], env, tmp)
+    check(status == 0 and 'network ok' in out,
+          'network SHM: opened by name through two daoShmNetd of the venv, written both ways', out)
+
+    print('== 6. GPU SHM')
     status, out = run([py, '-c', 'import daoShm; print(daoShm.daoLib.daoShmGpuAvailable())'], env, tmp)
     if not LINUX:
         report('SKIP', f'no GPU SHMs on {sys.platform}')
@@ -169,7 +227,7 @@ assert dao.shm({shmg!r}).is_gpu(), 'is_gpu'
         check(daemon is not None and os.path.realpath(daemon[1]) == os.path.realpath(os.path.join(bindir, 'daoGpuShmd')),
               f'the daemon is the one of the venv (pid {daemon[0] if daemon else "?"})')
 
-    print('== 6. cleanup')
+    print('== 7. cleanup')
     if daemon:
         os.kill(daemon[0], signal.SIGTERM)
         time.sleep(0.5)

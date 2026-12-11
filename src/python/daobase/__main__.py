@@ -1,7 +1,8 @@
 """python -m daobase: which dao this Python uses, and what may hide the pip install.
 
 Prints the files that `import dao` and `import daoShm` give, the libdao that is
-really loaded, and the daoGpuShmd that libdao would start (GPU SHMs). Warns when
+really loaded, the daoGpuShmd that libdao would start (GPU SHMs), and the
+daoShmNetd of the network SHMs, and whether one runs. Warns when
 the pip install is shadowed: by PYTHONPATH (a waf install, $DAOROOT/python), by a
 dao.py in the current directory, or by an empty entry of PYTHONPATH or
 LD_LIBRARY_PATH, which means "the current directory". (A folder named dao with no
@@ -178,6 +179,29 @@ def main():
                       f'set DAO_GPU_SOCKET for a separate one')
         # libdao starts the daemon by name: pkill -f with its path does not find it
         print('  (to stop one: kill <pid>)')
+
+    print('\ndaoShmNetd (network SHMs)')
+    try:
+        import daoNet
+    except Exception as e:                  # noqa: BLE001 -- reported, not raised
+        warn(f'import daoNet failed: {e}')
+    else:
+        try:
+            exe = daoNet.service_executable()
+        except daoNet.ServiceError:
+            exe = None
+        info('program', exe or 'not found')
+        scripts = sysconfig.get_path('scripts')
+        pip_netd = os.path.join(scripts, 'daoShmNetd.exe' if sys.platform == 'win32' else 'daoShmNetd') \
+            if scripts else None
+        if not exe:
+            warn('no daoShmNetd: reinstall with pip install daobase')
+        elif pip_netd and os.path.isfile(pip_netd) and os.path.realpath(exe) != os.path.realpath(pip_netd):
+            warn(f'daoShmNet.py start would run {exe}, not the one of the pip install ({pip_netd})')
+        port = daoNet.control_port()
+        # a service of either install serves this Python: they speak the same protocol
+        info('service', f'running (control port {port})' if daoNet.running(port)
+             else f'not running (control port {port}): daoShmNet.py start, for network SHMs')
 
     print()
     if _warnings:
