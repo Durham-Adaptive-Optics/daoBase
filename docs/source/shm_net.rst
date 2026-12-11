@@ -3,8 +3,8 @@ Network SHMs
 
 .. note::
 
-   **New.** Tested on Linux (x86-64). The service and the library compile for macOS
-   (Intel, Apple silicon) and Windows, where they have not been run yet. GPU SHMs are
+   **New.** Tested on Linux (x86-64) and macOS. The service and the library compile for
+   Windows, where they have not been run yet. GPU SHMs are
    listed but not shared yet.
 
 Every dao SHM of the network, **opened by its name**, as if it were local.
@@ -541,10 +541,12 @@ Platforms
 ---------
 
 * **Linux**: tested (``test/test_shm_net.py``, the benchmark, the examples).
-* **macOS, Windows**: ``daoShmNetd`` and ``daoNetResolve`` compile there without a
-  warning (checked by cross-compilation), through one small portability layer
-  (``src/c/daoNetPlatform.h``: sockets, threads, clocks, directories); not run yet.
-  Differences: idle replicas are not dropped automatically (``daoShmNet.py release``);
+* **macOS**: tested. The launchd part of ``daoShmNetdService`` is not tested yet.
+* **Windows**: ``daoShmNetd`` and ``daoNetResolve`` compile without a warning (checked by
+  cross-compilation); not run yet.
+* macOS and Windows go through one small portability layer (``src/c/daoNetPlatform.h``:
+  sockets, threads, clocks, directories). Differences from Linux: idle replicas are not
+  dropped automatically (``daoShmNet.py release``);
   on Windows the SHMs are in ``$DAO_SHM_DIR`` or the current directory; allow
   ``daoShmNetd`` through the firewall (TCP 7710, UDP 7711).
 * Little-endian machines only (x86-64, ARM): the wire format is little-endian.
@@ -653,8 +655,8 @@ Roadmap and status
        every-frame mode for recorders
    * - 8. Integration: install, docs, examples, tests
      - done (``waf`` and ``pip install daobase`` build ``daoShmNetd`` and install
-       ``daoShmNet.py``); next: macOS and Windows
-       runs, a CI job, ``daoServer`` reading the services' lists
+       ``daoShmNet.py``; tested on Linux and macOS); next: a Windows run, a CI job,
+       ``daoServer`` reading the services' lists
    * - 9. Later: GPU SHMs (host copy), UDP for tiny SHMs, multicast for one big frame to
        many readers, RDMA
      - open
