@@ -173,6 +173,12 @@ with a new layout, recreate the SHMs and rebuild every program that uses dao (C,
 mex, the Node.js addon); the Python, Julia and Rust bindings follow ``dao.h``. A program built against an **older**
 dao cannot detect a newer SHM, so rebuild everything together.
 
+**Creating an SHM that exists** (a writer restarting) never truncates its file in place: a
+process mapping it would get ``SIGBUS`` on its next access. With the same size, the same file
+is used, zeroed: its readers keep working and see the new writer's frames. With another size, a
+new file takes its place: the processes mapping the old one keep it, intact, and
+``daoShmIsStale`` tells them to open the new one.
+
 Closing Shared Memory
 ---------------------
 

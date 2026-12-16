@@ -40,7 +40,10 @@ For Ubuntu and Debian-based distributions:
 
 .. code-block:: bash
 
-   sudo apt install -y libtool pkg-config build-essential autoconf automake python3 python-is-python3 libssl-dev libncurses5-dev libncursesw5-dev redis libgtest-dev libgsl-dev libzmq3-dev protobuf-compiler numactl libnuma-dev
+   sudo apt install -y libtool pkg-config build-essential autoconf automake python3 python-is-python3 libssl-dev libncurses5-dev libncursesw5-dev redis libgtest-dev libgsl-dev libzmq3-dev protobuf-compiler numactl libnuma-dev libzstd-dev
+
+``libzstd`` is optional: without it ``daoShmNetd`` builds without ``--compress`` (see
+:doc:`shm_net`).
 
 macOS
 -----
@@ -49,7 +52,7 @@ You need Homebrew for package management on macOS:
 
 .. code-block:: bash
 
-   brew install pkg-config zeromq protobuf gsl
+   brew install pkg-config zeromq protobuf gsl zstd
 
 If you use Anaconda, there could be a conflict between protobuf versions, so uninstall the conda version:
 

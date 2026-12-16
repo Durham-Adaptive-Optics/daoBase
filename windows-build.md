@@ -140,6 +140,8 @@ libdaoProto is not yet compiled on Windows. This is due to a problem which shoul
 
 Unlike DAO on Linux/Mac, you cannot create a shared memory file over a file which already exists, if said file is still in use by another process on the system.
 
+`daoShmNetd` is built without compression on Windows (no libzstd in the build yet): `--compress` is accepted but its log says so, and it receives and serves raw frames, working with compressing services on other machines all the same.
+
 # Automated Installation Script
 
 An automated PowerShell script (`install-windows-deps.ps1`) is provided to simplify the installation of all prerequisites. This script automates the manual steps described above.

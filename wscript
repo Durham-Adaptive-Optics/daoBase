@@ -94,6 +94,12 @@ int main(void) { return 0; }
 					)
 	find_protoc(conf)
 
+	# network SHMs: zstd compresses frames for slow links (daoShmNetd --compress), optional
+	conf.env.HAVE_ZSTD = bool(conf.check_cfg(package='libzstd', args='--cflags --libs',
+								uselib_store='ZSTD', mandatory=False))
+	conf.msg('daoShmNetd compression (libzstd)', 'yes' if conf.env.HAVE_ZSTD else 'no',
+			color='GREEN' if conf.env.HAVE_ZSTD else 'YELLOW')
+
 	conf.check_cfg( package='yaml-cpp',
 					args='--cflags --libs',
 					uselib_store='YAMLCPP'

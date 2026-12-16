@@ -3,6 +3,18 @@
 
 The core is written in C, with a C++ layer built on top for the component/threading/state-machine framework, and bindings for Python, Rust, Julia, MATLAB and JavaScript (Node.js) — so a pipeline can mix languages freely while every process still talks over the same shared-memory buffers. See [`daoTools`](https://github.com/Durham-Adaptive-Optics/daoTools) for the application layer (centroiding, reconstruction, loop control, GUIs) built on top of this library.
 
+## Network SHMs
+
+Every dao SHM of the network, opened by its name as if it were local: run
+`daoShmNet.py start` on each machine, then `daoShmOpen("/tmp/dm1Cmd.im.shm", &img)` or
+`daoShm.shm('/tmp/dm1Cmd.im.shm')` works whichever machine the SHM lives on. The
+services find each other, stream an SHM only while another machine uses it (the newest
+frame, straight into a local replica with the same name), and send writes back to its
+owner. One-minute demo: `python examples/shmNet/demo.py`; details, options and measured
+performance: [`docs/source/shm_net.rst`](docs/source/shm_net.rst).
+To run `daoShmNetd` as a service (systemd, launchd, a Windows scheduled task):
+[daoShmNetd-service.md](daoShmNetd-service.md).
+
 ## 📖 Documentation
 
 The complete documentation for installation, usage, and API reference can be found here:
@@ -112,7 +124,8 @@ pip install .
 ```
 
 This builds `libdao` and the protobuf modules, and installs the Python modules,
-`libdao` and the Python apps `daoServer.py` and `daoShmSem.py`. The pip package
+`libdao`, the Python apps `daoServer.py`, `daoShmSem.py` and `daoShmNet.py`, and
+`daoShmNetd` (network SHMs; on Linux also `daoGpuShmd`). The pip package
 is named `daobase`, and you import it as `dao`. The C++ library, the headers
 and the other language bindings still need the waf install above. A SHM
 created by one install can be read by the other.
@@ -158,19 +171,22 @@ cover.
 ## Linux package
 Package for Redhat based distribution... to be adapted for other Linux distrib
 ```
-yum install openssl-devel protobuf-devel gsl-devel numactl-devel glibc-devel ncurses-devel redis gtest-devel zeromq zeromq-devel
+yum install openssl-devel protobuf-devel gsl-devel numactl-devel glibc-devel ncurses-devel redis gtest-devel zeromq zeromq-devel libzstd-devel
 ```
 for ubuntu distribution:
 
 ```
-sudo apt install -y libtool pkg-config build-essential autoconf automake python3 python-is-python3 libssl-dev libncurses5-dev libncursesw5-dev redis libgtest-dev libgsl-dev libzmq3-dev protobuf-compiler numactl libnuma-dev
+sudo apt install -y libtool pkg-config build-essential autoconf automake python3 python-is-python3 libssl-dev libncurses5-dev libncursesw5-dev redis libgtest-dev libgsl-dev libzmq3-dev protobuf-compiler numactl libnuma-dev libzstd-dev
 ```
+
+`libzstd` is optional: without it `daoShmNetd` builds without `--compress` (frames over
+the network go raw).
 
 ## MAC
 
 You need homebrew for the packages.
 ```
-brew install pkg-config zeromq protobuf gsl
+brew install pkg-config zeromq protobuf gsl zstd
 
 ```
 
