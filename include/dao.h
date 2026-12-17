@@ -515,6 +515,37 @@ extern "C"
     } IMAGE;
     #endif
 
+    /** @brief What an SHM file holds, read from its header without opening it
+     *
+     * Filled by daoShmInfo: no mapping, no semaphore, no GPU attach, nothing
+     * written. For a list of SHMs (a viewer, daoShmNetd's catalogue): shape,
+     * type, counters of the newest frame. Fixed-size fields, the same on every
+     * system.
+     */
+    typedef struct {
+        char     name[DAO_SHM_NAME_LEN]; /**< the name in the header                       */
+        uint8_t  naxis;                  /**< 1, 2 or 3                                    */
+        uint8_t  atype;                  /**< _DATATYPE_*                                  */
+        uint8_t  write;                  /**< the newest frame is being written            */
+        uint8_t  gpu;                    /**< 1: the payload is on a GPU (daoShmCreateGpu) */
+        uint32_t size[3];                /**< unused axes: 0                               */
+        uint64_t nelement;
+        uint32_t fifo_size;              /**< 1: not a FIFO                                */
+        uint32_t fifo_last_written;      /**< the newest frame                             */
+        uint64_t cnt0;                   /**< counters of the newest frame                 */
+        uint64_t cnt1;
+        uint64_t cnt2;                   /**< frame ID                                     */
+        int64_t  atime_ns;               /**< its write time, ns since the epoch (0: none) */
+        double   creation_time;
+        uint16_t nsem;                   /**< semaphores                                   */
+        uint16_t nbkw;                   /**< keywords                                     */
+        uint32_t layout;                 /**< DAO_SHM_LAYOUT_VERSION                       */
+        uint32_t gpu_flags;              /**< DAO_GPU_MIRROR: host copy kept current       */
+        int32_t  gpu_device;
+        uint64_t gpu_size;               /**< payload bytes on the GPU                     */
+        uint64_t file_size;              /**< bytes of the file                            */
+    } DAO_SHM_INFO;
+
     #ifdef __cplusplus
 } //extern "C"
 #endif
@@ -544,6 +575,8 @@ extern "C" {
     // open / close
     DLL_EXPORT int_fast8_t daoShmOpen(const char* name, IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmClose(IMAGE* image);
+    // what an SHM file holds, without opening it (lists, catalogues)
+    DLL_EXPORT int_fast8_t daoShmInfo(const char* name, DAO_SHM_INFO* info);
     // follow a SHM recreated by a restart (readers, e.g. GUIs; never called by dao itself)
     DLL_EXPORT int daoShmIsStale(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmReattach(IMAGE* image);

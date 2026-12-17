@@ -152,6 +152,32 @@ Accessing timestamp data:
    # Get timestamp from shared memory
    timestamp = shared_mem.get_timestamp()
 
+**Without opening an SHM.** ``daoShmInfo`` reads what an SHM file holds from its header,
+with plain file reads: no mapping, no semaphore, no GPU attach, nothing written. It gives the
+name, shape, type, FIFO depth, GPU or not, the counters and write time of the newest frame
+(``DAO_SHM_INFO`` in ``dao.h``); two calls give the update rate. It is meant for lists of
+SHMs: the viewers' lists, daoShmNetd's catalogue. It returns ``DAO_NOTREADY`` for a file absent,
+still being created or truncated, and ``DAO_ERROR`` for a file that is not a dao SHM of this
+layout.
+
+.. code-block:: c
+
+   DAO_SHM_INFO info;
+   if (daoShmInfo("/tmp/shIm.im.shm", &info) == DAO_SUCCESS)
+       printf("%u x %u, atype %u, cnt0 %lu\n", info.size[0], info.size[1], info.atype, info.cnt0);
+
+.. code-block:: python
+
+   import glob, dao
+   for p in glob.glob("/tmp/*.im.shm"):
+       i = dao.shm_info(p)                  # None: not ready, or not a dao SHM
+       if i:
+           print(p, i["shape"], i["dtype"], i["cnt0"], "GPU" if i["gpu"] else "")
+
+.. code-block:: rust
+
+   let i = dao::info("/tmp/shIm.im.shm")?;  // dao::Info: shape(), dtype(), cnt0, gpu, ...
+
 Memory Layout
 ------------
 

@@ -3398,18 +3398,148 @@ int_fast8_t daoShmClose(IMAGE *image)
  * never mapped, so a file still being created is never touched. */
 static int shm_file_ready(const char *name)
 {
-    IMAGE_METADATA hdr;
-    FILE *f = fopen(name, "rb");
-    size_t got;
-    if (!f)
+    DAO_SHM_INFO info;
+    return daoShmInfo(name, &info) == DAO_SUCCESS;
+}
+
+/** Bytes of one element of atype, 0 for an unknown type. */
+static size_t shm_atype_size(uint8_t atype)
+{
+    switch (atype)
+    {
+    case _DATATYPE_UINT8:
+    case _DATATYPE_INT8:
+        return 1;
+    case _DATATYPE_UINT16:
+    case _DATATYPE_INT16:
+        return 2;
+    case _DATATYPE_UINT32:
+    case _DATATYPE_INT32:
+    case _DATATYPE_FLOAT:
+        return 4;
+    case _DATATYPE_UINT64:
+    case _DATATYPE_INT64:
+    case _DATATYPE_DOUBLE:
+    case _DATATYPE_COMPLEX_FLOAT:
+        return 8;
+    case _DATATYPE_COMPLEX_DOUBLE:
+        return 16;
+    default:
         return 0;
-    got = fread(&hdr, 1, sizeof hdr, f);
+    }
+}
+
+/**
+ * @brief What the SHM file at name holds, read from its header with stdio: no
+ * mapping, no semaphore, no GPU attach, nothing written. For lists of SHMs
+ * (viewers, daoShmNetd's catalogue): shape, type, FIFO, GPU, and the counters
+ * and write time of the newest frame (read again at each call: two calls give
+ * its update rate). A GPU SHM is described, its payload is not read.
+ *
+ * @param name path of the SHM file (e.g. "/tmp/shIm.im.shm")
+ * @param info filled on success
+ * @return DAO_SUCCESS; DAO_NOTREADY if the file is absent, still being created
+ * or truncated; DAO_ERROR if it is not a dao SHM of this layout, or its shape
+ * or type is invalid
+ */
+int_fast8_t daoShmInfo(const char *name, DAO_SHM_INFO *info)
+{
+    IMAGE_METADATA hdr;
+    IMAGE_METADATA last;
+    FILE *f;
+    size_t esize;
+    uint32_t i;
+    uint64_t need;
+    int64_t size;
+
+    if (!name || !info)
+    {
+        return DAO_ERROR;
+    }
+    f = fopen(name, "rb");
+    if (!f)
+    {
+        return DAO_NOTREADY;
+    }
+    if (fread(&hdr, 1, sizeof hdr, f) != sizeof hdr)
+    {
+        fclose(f);
+        return DAO_NOTREADY;
+    }
+    if (hdr.magic != DAO_SHM_MAGIC || hdr.layout != DAO_SHM_LAYOUT_VERSION)
+    {
+        fclose(f);
+        return DAO_ERROR;
+    }
+    if (hdr.creation_time == 0 || hdr.fifo_size < 1)
+    {
+        fclose(f);
+        return DAO_NOTREADY;                     /* being created: fifo_size is set last */
+    }
+    esize = shm_atype_size(hdr.atype);
+    if (esize == 0 || hdr.naxis < 1 || hdr.naxis > 3)
+    {
+        fclose(f);
+        return DAO_ERROR;
+    }
+    for (i = 0; i < hdr.naxis; i++)
+    {
+        if (hdr.size[i] < 1)
+        {
+            fclose(f);
+            return DAO_ERROR;
+        }
+    }
+    need = (uint64_t) hdr.fifo_size * (sizeof(IMAGE_METADATA) + hdr.nelement * esize);
+#ifdef _WIN32
+    size = _fseeki64(f, 0, SEEK_END) == 0 ? _ftelli64(f) : -1;   /* files over 2 GB */
+#else
+    size = fseeko(f, 0, SEEK_END) == 0 ? (int64_t) ftello(f) : -1;
+#endif
+    if (size < 0 || (uint64_t) size < need)
+    {
+        fclose(f);
+        return DAO_NOTREADY;                     /* truncated, or still growing */
+    }
+    /* the counters of the newest frame live in its own metadata */
+    last = hdr;
+    if (hdr.fifo_last_written > 0 && hdr.fifo_last_written < hdr.fifo_size)
+    {
+        if (fseek(f, (long) (hdr.fifo_last_written * sizeof(IMAGE_METADATA)), SEEK_SET) != 0
+            || fread(&last, 1, sizeof last, f) != sizeof last)
+        {
+            last = hdr;
+        }
+    }
     fclose(f);
-    return got == sizeof hdr
-        && hdr.magic == DAO_SHM_MAGIC
-        && hdr.layout == DAO_SHM_LAYOUT_VERSION
-        && hdr.creation_time != 0
-        && hdr.fifo_size >= 1;
+
+    memset(info, 0, sizeof *info);
+    memcpy(info->name, hdr.name, sizeof info->name);
+    info->name[sizeof info->name - 1] = '\0';
+    info->naxis = hdr.naxis;
+    info->atype = hdr.atype;
+    info->write = last.write;
+    info->gpu = hdr.gpu_magic == DAO_GPU_MAGIC;
+    for (i = 0; i < hdr.naxis; i++)
+    {
+        info->size[i] = hdr.size[i];
+    }
+    info->nelement = hdr.nelement;
+    info->fifo_size = hdr.fifo_size;
+    info->fifo_last_written = hdr.fifo_last_written < hdr.fifo_size ? hdr.fifo_last_written : 0;
+    info->cnt0 = last.cnt0;
+    info->cnt1 = last.cnt1;
+    info->cnt2 = last.cnt2;
+    info->atime_ns = last.atime.tsfixed.secondlong;
+    info->creation_time = hdr.creation_time;
+    info->nsem = hdr.sem;
+    info->nbkw = hdr.NBkw;
+    info->layout = hdr.layout;
+    info->gpu_flags = info->gpu ? hdr.gpu_flags : 0;
+    info->gpu_device = info->gpu ? hdr.gpu_device : 0;
+    info->gpu_size = info->gpu ? hdr.gpu_size : 0;
+    info->file_size = (uint64_t) size;
+    return DAO_SUCCESS;
 }
 
 /**

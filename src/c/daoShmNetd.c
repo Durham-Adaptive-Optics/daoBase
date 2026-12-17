@@ -344,58 +344,56 @@ static uint64_t shm_stamp(const char *path)
  * machine, 1 a replica (owner: its machine, "" if unknown), -1 not usable. */
 static int read_shm_file(const char *path, ShmInfo *info, char *owner, size_t olen)
 {
-    IMAGE_METADATA md;
+    DAO_SHM_INFO hdr;
     IMAGE_KEYWORD kw;
-    FILE *f = fopen(path, "rb");
-    size_t el;
-    uint32_t i, fifo;
+    FILE *f;
+    uint32_t i;
     long long offset;
     int replica = 0;
-    if (!f)
-        return -1;
-    if (fread(&md, sizeof md, 1, f) != 1 || md.magic != DAO_SHM_MAGIC
-        || md.layout != DAO_SHM_LAYOUT_VERSION || md.naxis < 1 || md.naxis > 3) {
-        fclose(f);
-        return -1;
-    }
-    el = atype_size(md.atype);
-    fifo = md.fifo_size ? md.fifo_size : 1;
-    offset = (long long) fifo * (long long) sizeof(IMAGE_METADATA)
-             + (long long) fifo * (long long) md.nelement * (long long) el;
-    /* what daoShmOpen would refuse (by exiting): an empty axis, a truncated file */
-    for (i = 0; i < md.naxis; i++)
-        if (md.size[i] < 1) {
-            fclose(f);
-            return -1;
-        }
-    if (fseek(f, 0, SEEK_END) != 0 || ftell(f) < (long) offset) {
-        fclose(f);
+
+    /* the header, through libdao (no SHM opened): magic, layout, shape, type, size */
+    if (daoShmInfo(path, &hdr) != DAO_SUCCESS)
+    {
         return -1;
     }
+    offset = (long long) hdr.fifo_size * (long long) sizeof(IMAGE_METADATA)
+             + (long long) hdr.fifo_size * (long long) hdr.nelement * (long long) atype_size(hdr.atype);
     /* a replica: its keyword NET_REPLICA, its owner in the comment (the value holds
      * 15 characters only) */
     if (owner && olen)
+    {
         owner[0] = '\0';
-    if (md.NBkw > 0 && fseek(f, (long) offset, SEEK_SET) == 0)
-        for (i = 0; i < md.NBkw && !replica && fread(&kw, sizeof kw, 1, f) == 1; i++)
-            if (strncmp(kw.name, "NET_REPLICA", sizeof kw.name) == 0) {
-                size_t tag = strlen(REPLICA_OWNER_TAG);
-                replica = 1;
-                kw.comment[sizeof kw.comment - 1] = '\0';
-                if (owner && olen && strncmp(kw.comment, REPLICA_OWNER_TAG, tag) == 0)
-                    snprintf(owner, olen, "%s", kw.comment + tag);
+    }
+    if (hdr.nbkw > 0 && (f = fopen(path, "rb")) != NULL)
+    {
+        if (fseek(f, (long) offset, SEEK_SET) == 0)
+        {
+            for (i = 0; i < hdr.nbkw && !replica && fread(&kw, sizeof kw, 1, f) == 1; i++)
+            {
+                if (strncmp(kw.name, "NET_REPLICA", sizeof kw.name) == 0)
+                {
+                    size_t tag = strlen(REPLICA_OWNER_TAG);
+                    replica = 1;
+                    kw.comment[sizeof kw.comment - 1] = '\0';
+                    if (owner && olen && strncmp(kw.comment, REPLICA_OWNER_TAG, tag) == 0)
+                    {
+                        snprintf(owner, olen, "%s", kw.comment + tag);
+                    }
+                }
             }
-    fclose(f);
-    if (el == 0)
-        return -1;
+        }
+        fclose(f);
+    }
     memset(info, 0, sizeof *info);
-    info->naxis = md.naxis;
-    info->atype = md.atype;
-    info->nbkw = md.NBkw;
+    info->naxis = hdr.naxis;
+    info->atype = hdr.atype;
+    info->nbkw = hdr.nbkw;
     for (i = 0; i < 3; i++)
-        info->size[i] = i < md.naxis ? md.size[i] : 1;
-    info->fifo = fifo;
-    info->gpu = md.gpu_magic != 0;
+    {
+        info->size[i] = i < hdr.naxis ? hdr.size[i] : 1;
+    }
+    info->fifo = hdr.fifo_size;
+    info->gpu = hdr.gpu;
     return replica;
 }
 

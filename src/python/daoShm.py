@@ -423,6 +423,56 @@ else:
             ('gpu', ctypes.c_void_p)
         ]
 
+class DAO_SHM_INFO(ctypes.Structure):
+    """dao.h DAO_SHM_INFO: what an SHM file holds, read by daoShmInfo."""
+    _fields_ = [
+        ("name", ctypes.c_char * DAO_SHM_NAME_LEN),
+        ("naxis", ctypes.c_uint8),
+        ("atype", ctypes.c_uint8),
+        ("write", ctypes.c_uint8),
+        ("gpu", ctypes.c_uint8),
+        ("size", ctypes.c_uint32 * 3),
+        ("nelement", ctypes.c_uint64),
+        ("fifo_size", ctypes.c_uint32),
+        ("fifo_last_written", ctypes.c_uint32),
+        ("cnt0", ctypes.c_uint64),
+        ("cnt1", ctypes.c_uint64),
+        ("cnt2", ctypes.c_uint64),
+        ("atime_ns", ctypes.c_int64),
+        ("creation_time", ctypes.c_double),
+        ("nsem", ctypes.c_uint16),
+        ("nbkw", ctypes.c_uint16),
+        ("layout", ctypes.c_uint32),
+        ("gpu_flags", ctypes.c_uint32),
+        ("gpu_device", ctypes.c_int32),
+        ("gpu_size", ctypes.c_uint64),
+        ("file_size", ctypes.c_uint64),
+    ]
+
+daoLib.daoShmInfo.argtypes = [ctypes.c_char_p, ctypes.POINTER(DAO_SHM_INFO)]
+daoLib.daoShmInfo.restype = ctypes.c_int8
+
+def shm_info(path):
+    """What the SHM file at path holds, read from its header without opening it (no
+    mapping, no semaphore, no GPU attach, nothing written): a dict with name, shape,
+    dtype (numpy), naxis, atype, nelement, fifo_size, fifo_last_written, cnt0, cnt1,
+    cnt2 (of the newest frame), atime_ns, creation_time, write, gpu, gpu_flags,
+    gpu_device, gpu_size, nsem, nbkw, layout, file_size. Two calls give the update
+    rate (cnt0). None if the file is absent, still being created, or not a dao SHM.
+
+    Example: [(p, dao.shm_info(p)["shape"]) for p in glob.glob("/tmp/*.im.shm")]"""
+    info = DAO_SHM_INFO()
+    if daoLib.daoShmInfo(str(path).encode('utf-8'), ctypes.byref(info)) != 0:
+        return None
+    d = {f: getattr(info, f) for f, _ in DAO_SHM_INFO._fields_}
+    d['name'] = info.name.decode('utf-8', 'replace')
+    d['size'] = list(info.size)
+    d['shape'] = tuple(int(n) for n in info.size[:info.naxis])
+    d['dtype'] = daoType2NpType(info.atype)
+    d['write'] = bool(info.write)
+    d['gpu'] = bool(info.gpu)
+    return d
+
 class shm:
     DAO_SUCCESS = 0
     DAO_ERROR = 1
@@ -1284,15 +1334,23 @@ class shm:
 
     def get_counter(self,):
         ''' --------------------------------------------------------------
-        Read the image counter from SHM
+        The counter (cnt0) of the newest frame, read by libdao
+        (daoShmGetCounter) from the mapping: under a microsecond
         -------------------------------------------------------------- '''
-        return self.get_meta_data()['cnt0']
+        if self._auto_reattach:
+            self._maybe_reattach()
+        return int(self.daoShmGetCounter(ctypes.byref(self.image)))
 
     def get_frame_id(self,):
         ''' --------------------------------------------------------------
-        Read the image counter from SHM
+        The frame ID (cnt2) of the newest frame, read from the metadata
+        libdao maps
         -------------------------------------------------------------- '''
-        return self.get_meta_data()['cnt2']
+        if self._auto_reattach:
+            self._maybe_reattach()
+        md = self.image.md
+        last = md[0].fifo_last_written
+        return int(md[last if last < md[0].fifo_size else 0].cnt2)
 
     def get_timestamp(self, ):
         md=self.get_meta_data()

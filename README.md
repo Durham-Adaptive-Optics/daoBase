@@ -312,6 +312,10 @@ waf install
 When `node` and `node-gyp` are found (`apt install nodejs node-gyp`), waf also builds the
 JavaScript binding and installs it to `$DAOROOT/lib/node_modules/dao`
 (`waf configure --without-javascript` to skip it).
+When `cargo` and libclang are found (`apt install libclang-dev`), waf also builds the
+Rust binding (`waf --test` runs its tests) and installs the crate to
+`$DAOROOT/rust/dao`, used in a `Cargo.toml` as `dao = { path = "<DAOROOT>/rust/dao" }`
+(`waf configure --without-rust` to skip it; see [src/rust/README.md](src/rust/README.md)).
 
 # Documentation
 Documents are built using doxygen and sphinx. To build the documents use the following command
