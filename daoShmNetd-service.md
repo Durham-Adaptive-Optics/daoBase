@@ -16,6 +16,15 @@ or an administrator.
 
 So the service is always installed for one user, not for the whole machine.
 
+**Started by hand or from a GUI**: `daoShmNet.py start` and the *Start* button of
+daoTools' `daoNetdDisp.py` run `daoShmNetd` directly, not through systemd or launchd:
+it is not restarted after a crash, its log is
+`<temp dir>/daoShmNetd-<control port>.log`, and at the next log-in the service starts
+its own, with the options of its service file. Their *Stop* (`daoShmNet.py stop`)
+stops either one. To restart the installed service (after a `waf install`), use
+`systemctl --user restart daoShmNetd` or `launchctl kickstart -k
+gui/$(id -u)/org.dao.shmnetd`.
+
 ## The install script
 
 `daoShmNetdService` (bash, for Linux and macOS) and `daoShmNetdService.ps1`
@@ -102,6 +111,10 @@ daoShmNet.py stop                        # stop it until the next log-in
 tail -f ~/Library/Logs/daoShmNetd.log    # its log
 ```
 
+To check it after installing: `kickstart -k` gives a new pid; after
+`pkill -9 daoShmNetd` launchd starts a new one within seconds; after
+`daoShmNet.py stop` it stays stopped.
+
 The first time `daoShmNetd` listens on the network, macOS may ask whether it may
 accept incoming connections: answer **Allow**.
 
@@ -159,7 +172,8 @@ Without Python, the control port answers plain-text commands, on this machine on
 ## Status
 
 - **Linux**: the service and the script are tested.
-- **macOS**: the service is tested; the launchd part of the script is not tested yet.
+- **macOS**: the service and the script are tested: install, restart (`kickstart -k`),
+  restart by launchd after a crash, no restart after a clean stop.
 - **Windows**: neither is tested yet.
 
 The design of the network SHMs, all the options and the performance are in
