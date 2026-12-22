@@ -246,6 +246,14 @@ fn packet_table() {
         other => panic!("{:?}", other.map(|(_, r)| r)),
     }
 
+    // in place
+    w.write_frame::<u16>().unwrap()[per * 3] = 42;
+    w.announce_part(4, 3).unwrap();
+    match r.check_part::<u16>(3, 4).unwrap() {
+        Part::Ready(frame) => assert_eq!(frame[per * 3], 42),
+        other => panic!("{:?}", other),
+    }
+
     w.set_part_layout(&[0, 10, 10, 300]).unwrap();
     assert_eq!(r.part_range(2).unwrap(), Some(10..300));
     assert!(w.set_part_layout(&[0, 20, 10]).is_err());

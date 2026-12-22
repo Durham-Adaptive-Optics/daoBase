@@ -351,3 +351,22 @@ TEST(ShmPart, OldLayoutRefused)
         s.img.md[0].layout = DAO_SHM_LAYOUT_VERSION;      // so that its close is normal
     }
 }
+
+TEST(ShmPart, AnnounceInPlace)
+{
+    PartShm s("inp");
+    uint16_t *f = (uint16_t *)daoShmWriteFrame(&s.img);
+    ASSERT_EQ((void *)f, (void *)s.img.array.UI16);       // depth 1: the only frame
+    f[5] = 77;
+    EXPECT_EQ(daoShmCheckPart(&s.img, 4, 2, NULL), DAO_NOTREADY);
+    ASSERT_EQ(daoShmAnnouncePart(&s.img, 2, 4), DAO_SUCCESS);
+    void *seg = NULL;
+    ASSERT_EQ(daoShmCheckPart(&s.img, 4, 2, &seg), DAO_SUCCESS);
+    EXPECT_EQ(((uint16_t *)seg)[5], 77);
+    EXPECT_EQ(daoShmAnnouncePart(&s.img, DAO_PART_MAX, 4), DAO_ERROR);
+
+    // FIFO: the next slot
+    PartShm q("inq", 3);
+    uint16_t *g = (uint16_t *)daoShmWriteFrame(&q.img);
+    EXPECT_EQ((void *)g, (void *)(q.img.array.UI16 + q.img.md[0].nelement * ((q.img.md[0].fifo_last_written + 1) % 3)));
+}

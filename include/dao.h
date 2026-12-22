@@ -615,6 +615,9 @@ extern "C" {
         const struct timespec* timeout, int64_t spin_ns, void** segment_ptr);
     DLL_EXPORT int_fast8_t daoShmCheckPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
         void** segment_ptr);
+    // writer computing in place: the frame being written, then announce each packet
+    DLL_EXPORT void* daoShmWriteFrame(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmAnnouncePart(IMAGE* image, uint16_t packetId, uint64_t frameNumber);
     // packet table: where each packet is (writer sets it, readers get the range)
     DLL_EXPORT int_fast8_t daoShmSetPartLayout(IMAGE* image, const uint32_t* start, uint32_t nPackets);
     DLL_EXPORT int_fast8_t daoShmSetPartLayoutUniform(IMAGE* image, uint32_t nPackets, uint32_t firstId);

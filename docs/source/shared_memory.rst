@@ -363,6 +363,8 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
                               const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
    int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
+   void *daoShmWriteFrame(IMAGE *image);
+   int_fast8_t daoShmAnnouncePart(IMAGE *image, uint16_t packetId, uint64_t frameNumber);
    int_fast8_t daoShmSetPartLayout(IMAGE *image, const uint32_t *start, uint32_t nPackets);
    int_fast8_t daoShmSetPartLayoutUniform(IMAGE *image, uint32_t nPackets, uint32_t firstId);
    int_fast8_t daoShmGetPartRange(IMAGE *image, uint16_t packetId, uint32_t *position, uint32_t *nbVal);
@@ -508,6 +510,10 @@ numbered from 0 or 1 (an id with nothing in it has ``start[id] == start[id+1]``)
    int r = daoShmWaitPartRange(image, frame, id, &deadline, spinNs, &frameStart, &pos, &nb);
    // r == DAO_NOTREADY at once: the SHM has no packet table, read whole frames
    // the packet: elements pos .. pos + nb - 1 of frameStart
+
+A writer that computes a frame in place (a processing stage) takes the frame being written with ``daoShmWriteFrame``
+(the next FIFO slot), writes a packet into it, announces it with ``daoShmAnnouncePart(image, id, frame)`` (no copy),
+and publishes the frame with ``daoShmSetDataPartFinalize`` (Python: ``write_frame()``, ``announce_part``).
 
 ``daoShmGetPartRange(image, id, &pos, &nb)`` gives the range alone (``DAO_NOTREADY``: no table), ``daoShmInfo`` the
 number of packets of the table (``part_count``). With a table, ``daoShmSetDataPart`` announces a packet when a write reaches

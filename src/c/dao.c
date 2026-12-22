@@ -1408,6 +1408,48 @@ int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId
     return r;
 }
 
+/**
+ * @brief The frame being written (the next FIFO slot), to compute a frame in
+ * place and announce its packets with daoShmAnnouncePart
+ *
+ * @param image  SHM (not a GPU SHM)
+ * @return its first element, NULL for a GPU SHM
+ */
+void *daoShmWriteFrame(IMAGE *image)
+{
+    if (!image || !image->md || daoShmIsGpu(image))
+    {
+        return NULL;
+    }
+    uint32_t n = image->md[0].fifo_size ? image->md[0].fifo_size : 1;
+    uint32_t w = (((volatile IMAGE_METADATA *)image->md)[0].fifo_last_written + 1) % n;
+    return part_slot_ptr(image, w);
+}
+
+/**
+ * @brief Announce packet packetId of frame frameNumber, written in place
+ * (daoShmWriteFrame) instead of with daoShmSetDataPart: wakes the readers
+ * waiting for it (daoShmWaitPart). Its data must be in the frame already;
+ * daoShmSetDataPartFinalize publishes the frame as usual.
+ *
+ * @param image        SHM written in parts (not a GPU SHM)
+ * @param packetId     packet (< DAO_PART_MAX)
+ * @param frameNumber  frame number (from 1)
+ * @return DAO_SUCCESS or DAO_ERROR
+ */
+int_fast8_t daoShmAnnouncePart(IMAGE *image, uint16_t packetId, uint64_t frameNumber)
+{
+    if (!image || !image->md || daoShmIsGpu(image) || packetId >= DAO_PART_MAX)
+    {
+        return DAO_ERROR;
+    }
+    uint32_t n = image->md[0].fifo_size ? image->md[0].fifo_size : 1;
+    uint32_t w = (((volatile IMAGE_METADATA *)image->md)[0].fifo_last_written + 1) % n;
+    image->md[w].packetNb = packetId;
+    part_publish(&image->md[w].lastNbArray[packetId], frameNumber);
+    return DAO_SUCCESS;
+}
+
 /* ----------------------------------------------------------------------
  * Packet table (md[0].partCount, md[0].partStart): where each packet of a
  * frame written in parts is. Set by the writer, read by the readers; a SHM

@@ -479,6 +479,25 @@ impl Shm {
         self.part(r, ptr)
     }
 
+    /// The frame being written (the next FIFO slot), to compute it in place;
+    /// announce each packet with [`Shm::announce_part`], then
+    /// [`Shm::set_data_part_finalize`].
+    pub fn write_frame<T: DaoType>(&mut self) -> Result<&mut [T], i8> {
+        self.check_type::<T>()?;
+        let ptr = unsafe { sys::daoShmWriteFrame(&mut *self.image) };
+        if ptr.is_null() {
+            return Err(1);
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr as *mut T, self.nelement()) })
+    }
+
+    /// Announce packet `packet_id` of frame `frame`, written in place
+    /// ([`Shm::write_frame`]): wakes the readers waiting for it.
+    pub fn announce_part(&mut self, packet_id: u16, frame: u64) -> Result<(), i8> {
+        let r = unsafe { sys::daoShmAnnouncePart(&mut *self.image, packet_id, frame) };
+        if r == 0 { Ok(()) } else { Err(r as i8) }
+    }
+
     /// Describe where each packet of a frame is (the packet table, in the SHM
     /// header): packet `id` covers the elements `start[id]..start[id + 1]`.
     /// Call it before writing parts, and again between two frames when the

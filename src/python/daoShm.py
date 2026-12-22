@@ -586,6 +586,14 @@ class shm:
         ]
         self.daoShmCheckPart.restype = ctypes.c_int8
 
+        # in-place writes: the frame being written, then announce each packet
+        self.daoShmWriteFrame = daoLib.daoShmWriteFrame
+        self.daoShmWriteFrame.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmWriteFrame.restype = ctypes.c_void_p
+        self.daoShmAnnouncePart = daoLib.daoShmAnnouncePart
+        self.daoShmAnnouncePart.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_uint16, ctypes.c_uint64]
+        self.daoShmAnnouncePart.restype = ctypes.c_int8
+
         # packet table (where each packet of a frame is)
         self.daoShmSetPartLayout = daoLib.daoShmSetPartLayout
         self.daoShmSetPartLayout.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_uint32),
@@ -1012,6 +1020,20 @@ class shm:
         if result == self.DAO_ERROR:
             raise ValueError("wait_part: packet_id %d out of range or GPU SHM" % packet_id)
         return (result, self._part_frame(seg_ptr) if result == self.DAO_SUCCESS else None)
+
+    def write_frame(self):
+        ''' Zero-copy writable view of the frame being written (the next FIFO
+        slot): compute into it, announce_part() each packet, then
+        set_data_part_finalize(). '''
+        ptr = self.daoShmWriteFrame(ctypes.byref(self.image))
+        if not ptr:
+            raise ValueError("write_frame: not on a GPU SHM")
+        return self._part_frame(ptr)
+
+    def announce_part(self, packet_id, frame):
+        ''' Announce packet packet_id of frame frame, written in place in
+        write_frame(): wakes the readers waiting for it. '''
+        return self.daoShmAnnouncePart(ctypes.byref(self.image), packet_id, frame)
 
     def set_part_layout(self, start):
         ''' --------------------------------------------------------------

@@ -130,6 +130,9 @@ try:
     res, view, pos, nb = r.wait_part_range(5, 2, timeout=1)
     check("announced by its last write, range given", res == r.DAO_SUCCESS and (pos, nb) == (LINES * COLS, LINES * COLS)
           and (view.flat[pos:pos + nb] == 9).all())
+    wf = r.write_frame()
+    wf.flat[3 * LINES * COLS] = 42
+    check("in place: announce_part", r.announce_part(4, 5) == r.DAO_SUCCESS and r.check_part(5, 4)[1].flat[3 * LINES * COLS] == 42)
     check("any table", r.set_part_layout([0, 10, 10, 300]) == r.DAO_SUCCESS and r.get_part_range(2) == (10, 290))
     check("bad table refused", r.set_part_layout([0, 20, 10]) == r.DAO_ERROR and r.get_part_range(2) == (10, 290))
     check("table removed", r.set_part_layout([]) == r.DAO_SUCCESS and r.get_part_range(1) is None)
