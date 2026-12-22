@@ -467,6 +467,54 @@ void daoDestroyWindowsSecurityAttrs(SECURITY_ATTRIBUTES *sa, PACL dacl)
 /* semaphore names: the local name plus a prefix/suffix such as "Local\\DAO_" and "_sem00" */
 #define SEM_NAME_LEN (DAO_SHM_NAME_LEN + 32)
 
+#ifndef _WIN32
+/** Longest POSIX semaphore name macOS accepts (PSEMNAMLEN = 31 with the NUL) */
+#define SEM_POSIX_NAME_MAX_APPLE 30
+
+/**
+ * @brief POSIX name of a semaphore of SHM localName: "<localName>_<suffix>"
+ * (suffix "sem07", "semlog").
+ *
+ * macOS refuses names longer than 30 characters (ENAMETOOLONG), which left
+ * SHMs with long names without semaphores. There, a longer name becomes
+ * "<start of localName>~<hash>_<suffix>", the hash (FNV-1a, 8 hex digits) of
+ * the whole localName: the same SHM always gets the same names, in every
+ * process. Linux and other systems keep the plain name.
+ *
+ * @param out        buffer for the name
+ * @param n          size of out (SEM_NAME_LEN)
+ * @param localName  SHM file name without folder and extension
+ * @param suffix     "semNN" or "semlog"
+ */
+static void sem_posix_name(char *out, size_t n, const char *localName, const char *suffix)
+{
+    snprintf(out, n, "%s_%s", localName, suffix);
+#ifdef __APPLE__
+    if (strlen(out) > SEM_POSIX_NAME_MAX_APPLE)
+    {
+        uint32_t h = 2166136261u;
+        const unsigned char *c;
+        for (c = (const unsigned char *)localName; *c; c++)
+        {
+            h = (h ^ *c) * 16777619u;
+        }
+        int keep = SEM_POSIX_NAME_MAX_APPLE - (int)(1 + 8 + 1 + strlen(suffix));   /* ~hash_suffix */
+        snprintf(out, n, "%.*s~%08x_%s", keep > 0 ? keep : 0, localName, h, suffix);
+    }
+#endif
+}
+
+/**
+ * @brief sem_posix_name for semaphore number s ("<localName>_semNN")
+ */
+static void sem_posix_name_nb(char *out, size_t n, const char *localName, long s)
+{
+    char suffix[24];
+    snprintf(suffix, sizeof(suffix), "sem%02ld", s);
+    sem_posix_name(out, n, localName, suffix);
+}
+#endif
+
 /* Is there a file at path? (daoShmOpen: an SHM of another machine otherwise) */
 static int shm_file_exists(const char *path)
 {
@@ -878,7 +926,7 @@ int_fast8_t daoShmOpen(const char *name, IMAGE *image)
         sOK = 1;
         while(sOK==1)
         {
-            sprintf(shmSemName, "%s_sem%02ld", localName, snb);
+            sem_posix_name_nb(shmSemName, sizeof(shmSemName), localName, snb);
             daoDebug("semaphore %s\n", shmSemName);
             if((stest = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED)
             {
@@ -895,14 +943,14 @@ int_fast8_t daoShmOpen(const char *name, IMAGE *image)
         image->semptr = (sem_t**) calloc(image->md[0].sem, sizeof(sem_t*));   /* NULL: not there */
         for(s=0; s<snb; s++)
         {
-            sprintf(shmSemName, "%s_sem%02ld", localName, s);
+            sem_posix_name_nb(shmSemName, sizeof(shmSemName), localName, s);
             if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
             {
                 daoError("could not open semaphore %s\n", shmSemName);
             }
         }
 
-        sprintf(shmSemName, "%s_semlog", localName);
+        sem_posix_name(shmSemName, sizeof(shmSemName), localName, "semlog");
         if ((image->semlog = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
         {
             daoWarning("could not open semaphore %s\n", shmSemName);
@@ -1586,7 +1634,8 @@ int_fast8_t daoShmCreateSem(IMAGE *image, long NBsem)
 		// ... and remove associated files
         for(s1=NBsem; s1<100; s1++)
         {
-            sprintf(fname, "/dev/shm/sem.%s_sem%02ld", localName, s1);
+            sem_posix_name_nb(shmSemName, sizeof(shmSemName), localName, s1);
+            snprintf(fname, sizeof(fname), "/dev/shm/sem.%s", shmSemName);
             daoDebug("removing %s\n", fname);
             remove(fname);
         }
@@ -1624,12 +1673,12 @@ int_fast8_t daoShmCreateSem(IMAGE *image, long NBsem)
 			ReleaseSemaphore(image->semptr[s], 1, NULL);
 
 #else
-            sprintf(shmSemName, "%s_sem%02ld", localName, s);
+            sem_posix_name_nb(shmSemName, sizeof(shmSemName), localName, s);
             if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
             {
                 if ((image->semptr[s] = sem_open(shmSemName, O_CREAT, 0644, 1)) == SEM_FAILED) 
                 {
-                    perror("semaphore initilization\n");
+                    daoError("semaphore %s: %s\n", shmSemName, strerror(errno));
                 }
                 else
                 {
@@ -1768,14 +1817,15 @@ int_fast8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis,
 		daoDestroyWindowsSecurityAttrs(saSem, daclSem);
 
 #else
-        daoInfo("Creation %s_semlog\n", semFName);
-        sprintf(shmSemName, "%s_semlog", semFName);
+        sem_posix_name(shmSemName, sizeof(shmSemName), semFName, "semlog");
+        daoInfo("Creation %s\n", shmSemName);
         remove(shmSemName);
         image->semlog = NULL;
 
         if ((image->semlog = sem_open(shmSemName, O_CREAT, 0644, 1)) == SEM_FAILED)
         {
-            perror("semaphore creation / initilization");}
+            daoError("semaphore %s: %s\n", shmSemName, strerror(errno));
+        }
         else
         {
             sem_init(image->semlog, 1, 0);

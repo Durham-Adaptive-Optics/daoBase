@@ -98,6 +98,10 @@ its data (Linux: open file description lock; Windows: ``LockFileEx``), or on mac
 file next to the SHM (``.<file>.sem<n>``). ``daoShmClaimSem`` (Python: ``shm.sem``) gives a handle's
 semaphore, ``daoShmSemInUse`` (``shm.sem_in_use(n)``) whether any reader waits on semaphore n.
 
+The semaphores are named after the SHM file: ``<name>_sem00`` .. ``<name>_sem15`` and ``<name>_semlog`` for
+``/tmp/<name>.im.shm`` (on Windows ``Local\DAO_<name>_semNN``). macOS limits semaphore names to 30 characters: there, a
+longer name becomes ``<start of name>~<hash>_semNN``, the hash of the whole name, the same in every process.
+
 A reader's semaphore is freed when its handle is closed: ``daoShmClose`` in C
 (``daoShmReleaseSem`` gives it back without closing), and in the other languages when the
 object is freed -- Python (``shm`` dropped or ``close()``), C++ (``Dao::Shm``,

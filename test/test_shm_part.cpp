@@ -15,10 +15,13 @@
 
 namespace
 {
-/** @brief Unique SHM path for one test */
+/**
+ * @brief Unique SHM path for one test. Kept short: libdao names the
+ * semaphores <name>_semNN, and macOS limits semaphore names to 31 characters
+ */
 std::string shmPath(const char *tag)
 {
-    return "/tmp/daoTestPart_" + std::string(tag) + "_" + std::to_string(getpid()) + ".im.shm";
+    return "/tmp/tp" + std::string(tag) + std::to_string(getpid()) + ".im.shm";
 }
 
 /** @brief Absolute CLOCK_REALTIME deadline dt seconds from now */
@@ -105,7 +108,7 @@ TEST(ShmPart, CheckReadyThenOverwritten)
 
 TEST(ShmPart, WaitTimesOut)
 {
-    PartShm s("timeout");
+    PartShm s("tmo");
     struct timespec t = deadline(0.05);
     double t0 = now();
     EXPECT_EQ(daoShmWaitPart(&s.img, 1, 3, &t, 0, NULL), DAO_TIMEOUT);
@@ -134,7 +137,7 @@ TEST(ShmPart, WaitTimesOut)
 static void writerReader(uint32_t fifo, int64_t spin)
 {
     const uint32_t NFRAMES = 40, LINES = 8, NPKT = PartShm::ROWS / LINES;
-    PartShm s(fifo > 1 ? "procfifo" : "proc", fifo);
+    PartShm s(fifo > 1 ? "pf" : spin == 0 ? "p0" : spin < 0 ? "ps" : "ph", fifo);
 
     pid_t pid = fork();
     ASSERT_GE(pid, 0);
@@ -204,8 +207,8 @@ static void writerReader(uint32_t fifo, int64_t spin)
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     EXPECT_EQ(bad, 0u);
     EXPECT_EQ(late, 0u);
-    printf("fifo %u spin %lld: %u packets in %.3f s, reader CPU %.1f %%\n", fifo, (long long)spin,
-        NFRAMES * NPKT, wall, 100.0 * cpu / wall);
+    printf("fifo %u spin %lld: %u packets in %.3f s, reader CPU %.1f %%, late %u, bad %u\n", fifo,
+        (long long)spin, NFRAMES * NPKT, wall, 100.0 * cpu / wall, late, bad);
 #if defined(__linux__)
     if (fifo == 1 && spin == 0)
     {
