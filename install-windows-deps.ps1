@@ -555,7 +555,11 @@ Cflags: -I$($InstallDir.Replace('\','/'))\/zeromq/include
     $zeromqPc | Out-File -FilePath "$pkgConfigDir\libzmq.pc" -Encoding ASCII
     
     # Create Protocol Buffers .pc file with absolute paths (no variables)
+    # prefix: waf takes the protoc of this libprotobuf (prefix\bin), not the
+    # first one in PATH (conda may bring another version)
     $protobufPc = @"
+prefix=$($InstallDir.Replace('\','/'))/protobuf
+
 Name: Protocol Buffers
 Description: Google's data interchange format
 Version: 3.20.0
@@ -728,6 +732,19 @@ try {
     }
     
     Write-Host "Environment variables set persistently for current user" -ForegroundColor Green
+
+    # Another Python before Miniconda's in PATH (python.org installs in the
+    # user PATH, the Store alias in WindowsApps): python would not be conda's
+    $allPaths = @([Environment]::GetEnvironmentVariable("PATH", "Machine") -split ';') + @($updatedPath -split ';')
+    $condaIndex = [Array]::IndexOf($allPaths, $minicondaPath)
+    if ($condaIndex -gt 0) {
+        $otherPythons = $allPaths[0..($condaIndex - 1)] | Where-Object { $_ -and (Test-Path (Join-Path $_ "python.exe")) }
+        if ($otherPythons) {
+            Write-Warning "Another Python comes before Miniconda in PATH: $($otherPythons -join ', ')"
+            Write-Host "  'python' will not be Miniconda's (no DAO packages). Move $minicondaPath and its Scripts" -ForegroundColor Yellow
+            Write-Host "  before it in your PATH, or use setup-dao-env.ps1 / setup-dao-env.bat (they put it first)." -ForegroundColor Yellow
+        }
+    }
 }
 catch {
     Write-Warning "Failed to set persistent environment variables: $($_.Exception.Message)"
@@ -745,7 +762,7 @@ echo (Note: These should already be set persistently, but this ensures they are 
 
 set DAOROOT=$DaoRoot
 set DAODATA=$DaoData
-set PATH=%PATH%;%DAOROOT%\bin;$protobufInstallPath\bin;$pkgConfigPath\bin;$minicondaPath;$minicondaPath\Scripts;$condaLibraryPath\bin
+set PATH=$minicondaPath;$minicondaPath\Scripts;%PATH%;%DAOROOT%\bin;$protobufInstallPath\bin;$pkgConfigPath\bin;$condaLibraryPath\bin
 set PYTHONPATH=%PYTHONPATH%;%DAOROOT%\python
 set PKG_CONFIG_PATH=%PKG_CONFIG_PATH%;%DAOROOT%\lib\pkgconfig;$pkgConfigLibPath;$condaLibraryPath\lib\pkgconfig
 
@@ -780,13 +797,17 @@ Write-Host "(Note: These should already be set persistently, but this ensures th
 `$env:DAOROOT = "$DaoRoot"
 `$env:DAODATA = "$DaoData"
 
-# Add paths to current session PATH
+# Miniconda's Python first: another Python (python.org, the Store alias) has
+# neither the DAO packages nor PYTHONPATH's modules
+`$pathParts = `$env:PATH -split ';' | Where-Object { `$_ -notin @("$minicondaPath", "$minicondaPath\Scripts") }
+`$env:PATH = (@("$minicondaPath", "$minicondaPath\Scripts") + `$pathParts) -join ';'
+
+# Add paths to current session PATH (protobuf\bin before conda's Library\bin:
+# conda has another libprotobuf / protoc)
 `$pathsToAdd = @(
     "`$env:DAOROOT\bin",
     "$protobufInstallPath\bin",
     "$pkgConfigPath\bin",
-    "$minicondaPath",
-    "$minicondaPath\Scripts",
     "$condaLibraryPath\bin"
 )
 

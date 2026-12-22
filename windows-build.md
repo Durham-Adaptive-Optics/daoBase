@@ -73,9 +73,17 @@ the build and DAO need:
 
 | Variable | Added |
 |---|---|
-| `PATH` | `%DAOROOT%\bin`, `protobuf\bin`, `pkg-config\bin`, `miniconda3`, `miniconda3\Scripts`, `miniconda3\Library\bin` (yaml-cpp DLL) |
+| `PATH` | `%DAOROOT%\bin`, `protobuf\bin`, `pkg-config\bin`, `miniconda3`, `miniconda3\Scripts`, `miniconda3\Library\bin` (yaml-cpp DLL, last) |
 | `PYTHONPATH` | `%DAOROOT%\python` |
 | `PKG_CONFIG_PATH` | `%DAOROOT%\lib\pkgconfig`, `C:\daoBase-deps\lib\pkgconfig` (ZeroMQ, Protocol Buffers), `miniconda3\Library\lib\pkgconfig` (yaml-cpp) |
+
+Two orders matter in `PATH`:
+
+- `protobuf\bin` before `miniconda3\Library\bin`: conda has its own `protoc` and libprotobuf DLL, of another version.
+- Miniconda's Python before any other: the script appends to the user `PATH`, so a Python installed from python.org
+  (in the user `PATH`) or the Microsoft Store alias comes first; the script warns about it. Move `miniconda3` and
+  `miniconda3\Scripts` up in the user `PATH` (Settings, "Edit environment variables for your account"), or use the
+  setup scripts below, which put them first.
 
 These are picked up by terminals opened **after** the script. In a terminal already open, load them with one of the
 two scripts it writes:
@@ -105,6 +113,18 @@ C:\daoBase-deps\
 ```
 
 # Build
+
+Check first that `python` is Miniconda's (Waf runs with it, and DAO uses its packages):
+
+```powershell
+Get-Command python | Select-Object Source        # C:\daoBase-deps\miniconda3\python.exe
+```
+
+If not, for this session (Miniconda's Python first, its `Library\bin` last):
+
+```powershell
+$env:PATH = "C:\daoBase-deps\miniconda3;C:\daoBase-deps\miniconda3\Scripts;" + (($env:PATH -split ';' | Where-Object { $_ -ne "C:\daoBase-deps\miniconda3\Library\bin" }) -join ';') + ";C:\daoBase-deps\miniconda3\Library\bin"
+```
 
 Waf is a Python script, not a command: run it with `python` and its path. The variables are written differently in
 PowerShell (`$env:DAOROOT`) and in CMD (`%DAOROOT%`); in PowerShell, `$DAOROOT` is an (empty) PowerShell variable, not
@@ -146,7 +166,7 @@ python "C:\daoBase-deps\waf-2.0.26" install
 ## Check the installation
 
 ```powershell
-python -c "import daoShm as d, numpy as np; s = d.shm(r'C:\daoData\test.im.shm', np.zeros((4, 4), np.float32)); print(s.get_data())"
+python -c "import dao, numpy as np; s = dao.shm(r'C:\daoData\test.im.shm', np.zeros((4, 4), np.float32)); print(s.get_data())"
 ```
 
 # Troubleshooting
@@ -164,6 +184,15 @@ python -c "import daoShm as d, numpy as np; s = d.shm(r'C:\daoData\test.im.shm',
   ```
 
   (the last two lines for this session only; running the script again sets them for good).
+- **`protoc.exe is version 35.1 but libprotobuf ... is 3.20.0`**: Waf found another `protoc` (conda's, in
+  `miniconda3\Library\bin`) before the one built with Protocol Buffers. Add the line
+  `prefix=C:/daoBase-deps/protobuf` at the top of `C:\daoBase-deps\lib\pkgconfig\protobuf.pc` (what the script now
+  writes), or give it for one configure: `$env:PROTOC = "C:\daoBase-deps\protobuf\bin\protoc.exe"`. Keep
+  `protobuf\bin` before `miniconda3\Library\bin` in `PATH`, so that programs load the 3.20 libprotobuf DLL.
+- **`ModuleNotFoundError: No module named 'dao'`**: `waf install` was not run (no `%DAOROOT%\python\dao.py`), or
+  `python` is not Miniconda's (`Get-Command python`): another Python (python.org, the Microsoft Store alias) comes first
+  in `PATH` and has neither the DAO path nor the packages. Put `C:\daoBase-deps\miniconda3` and its `Scripts` before it
+  in the user `PATH`, or run `C:\daoBase-deps\miniconda3\python.exe`.
 - **`Checking for 'libzmq'` or `'protobuf'` not found**: `PKG_CONFIG_PATH` does not contain
   `C:\daoBase-deps\lib\pkgconfig`: open a new terminal, or load `setup-dao-env.ps1` / `setup-dao-env.bat`.
 - **`--prefix=` empty, files installed in the wrong place**: in PowerShell, write `$env:DAOROOT`, not `$DAOROOT`.
@@ -238,7 +267,9 @@ Install a Windows build of pkg-config (pkg-config-lite 0.28-1, https://sourcefor
 and add its `bin` folder to `PATH`.
 
 ZeroMQ and Protocol Buffers built this way have no `.pc` file: write them in a folder of your choice
-(`C:\daoBase-deps\lib\pkgconfig`), named **`libzmq.pc`** and **`protobuf.pc`** (the names Waf looks for). Use `/` in the
+(`C:\daoBase-deps\lib\pkgconfig`), named **`libzmq.pc`** and **`protobuf.pc`** (the names Waf looks for). The `prefix=`
+line of `protobuf.pc` tells Waf where the matching `protoc` is (`prefix\bin`): without it, Waf takes the first `protoc`
+in `PATH`, which may be another version (conda installs one). Use `/` in the
 paths (or `\\`: a single `\` is not understood). Check the library names in the `lib` folders (`libzmq-v143-mt-4_3_5.lib`
 for instance: `-llibzmq-v143-mt-4_3_5`).
 
@@ -251,6 +282,8 @@ Cflags: -IC:/daoBase-deps/zeromq/include
 ```
 
 ```
+prefix=C:/daoBase-deps/protobuf
+
 Name: protobuf
 Description: Protocol Buffers
 Version: 3.20.0
@@ -276,12 +309,13 @@ Download Waf 2.0.26 (https://waf.io/waf-2.0.26) and keep it anywhere, e.g. `C:\d
 
 ## Environment
 
-For every session (or once, as user environment variables):
+For every session (or once, as user environment variables). Miniconda's Python comes first, `protobuf\bin` before conda's
+`Library\bin`:
 
 ```bat
 set DAOROOT=C:\daoBase
 set DAODATA=C:\daoData
-set PATH=%PATH%;%DAOROOT%\bin;C:\daoBase-deps\protobuf\bin;C:\daoBase-deps\pkg-config\bin;C:\daoBase-deps\miniconda3\Library\bin
+set PATH=C:\daoBase-deps\miniconda3;C:\daoBase-deps\miniconda3\Scripts;%PATH%;%DAOROOT%\bin;C:\daoBase-deps\protobuf\bin;C:\daoBase-deps\pkg-config\bin;C:\daoBase-deps\miniconda3\Library\bin
 set PYTHONPATH=%PYTHONPATH%;%DAOROOT%\python
 set PKG_CONFIG_PATH=%PKG_CONFIG_PATH%;%DAOROOT%\lib\pkgconfig;C:\daoBase-deps\lib\pkgconfig;C:\daoBase-deps\miniconda3\Library\lib\pkgconfig
 ```

@@ -303,6 +303,10 @@ the user (``PKG_CONFIG_PATH`` includes ``miniconda3\Library\lib\pkgconfig`` for 
 Building on Windows
 -------------------
 
+``python`` must be Miniconda's (``Get-Command python``): a Python from python.org or the Microsoft Store alias may come
+first in ``PATH`` (the script warns about it; ``setup-dao-env.ps1`` puts Miniconda first). In ``PATH``, ``protobuf\bin``
+must come before ``miniconda3\Library\bin`` (conda's own protoc and libprotobuf are another version).
+
 Waf is a Python script: run it with ``python`` and its path. In PowerShell the environment variable is
 ``$env:DAOROOT`` (``$DAOROOT`` is an empty PowerShell variable):
 
