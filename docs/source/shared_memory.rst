@@ -352,6 +352,14 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    // Write data to shared memory (advances the FIFO automatically)
    int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image);
 
+   // Partial writes and reads (see "Partial writes and reads" below)
+   int_fast8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t position,
+                                 uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
+   int_fast8_t daoShmSetDataPartFinalize(IMAGE *image);
+   int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                              const struct timespec *timeout, void **segment_ptr);
+   int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
+
    // Wait for updates
    int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb);
    int_fast8_t daoShmWaitForCounter(IMAGE *image);
