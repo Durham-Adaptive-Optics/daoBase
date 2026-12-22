@@ -197,6 +197,8 @@ pub struct Info {
     pub gpu_device: i32,
     pub gpu_size: u64,
     pub file_size: u64,
+    /// Packets in its packet table ([`Shm::set_part_layout`]), 0: none
+    pub part_count: u32,
 }
 
 impl Info {
@@ -246,6 +248,7 @@ pub fn info(path: &str) -> Result<Info, i8> {
         gpu_device: i.gpu_device,
         gpu_size: i.gpu_size,
         file_size: i.file_size,
+        part_count: i.part_count,
     })
 }
 
@@ -474,6 +477,49 @@ impl Shm {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let r = unsafe { sys::daoShmWaitPart(&mut *self.image, frame, packet_id, tsp, spin_ns, &mut ptr) } as i32;
         self.part(r, ptr)
+    }
+
+    /// Describe where each packet of a frame is (the packet table, in the SHM
+    /// header): packet `id` covers the elements `start[id]..start[id + 1]`.
+    /// Call it before writing parts, and again between two frames when the
+    /// geometry changes. With a table, a packet written in several
+    /// [`Shm::set_data_part`] calls is announced by the write that reaches its
+    /// end. An empty `start` removes the table.
+    pub fn set_part_layout(&mut self, start: &[u32]) -> Result<(), i8> {
+        let n = start.len().saturating_sub(1) as u32;
+        let r = unsafe { sys::daoShmSetPartLayout(&mut *self.image, start.as_ptr(), n) };
+        if r == 0 { Ok(()) } else { Err(r as i8) }
+    }
+
+    /// The packet table of a frame cut in `n_packets` packets of (about) the
+    /// same size, in order, numbered from `first_id` (0 or 1).
+    pub fn set_part_layout_uniform(&mut self, n_packets: u32, first_id: u32) -> Result<(), i8> {
+        let r = unsafe { sys::daoShmSetPartLayoutUniform(&mut *self.image, n_packets, first_id) };
+        if r == 0 { Ok(()) } else { Err(r as i8) }
+    }
+
+    /// Where packet `packet_id` is in a frame (element range), `None` if the
+    /// SHM has no packet table.
+    pub fn part_range(&mut self, packet_id: u16) -> Result<Option<std::ops::Range<usize>>, i8> {
+        let (mut pos, mut nb) = (0u32, 0u32);
+        match unsafe { sys::daoShmGetPartRange(&mut *self.image, packet_id, &mut pos, &mut nb) } as i32 {
+            0 => Ok(Some(pos as usize..(pos + nb) as usize)),
+            sys::DAO_NOTREADY => Ok(None),
+            r => Err(r as i8),
+        }
+    }
+
+    /// [`Shm::wait_part`], also giving where the packet is in the frame:
+    /// `frame[range]` is the packet. `None` at once if the SHM has no packet
+    /// table (read whole frames instead).
+    pub fn wait_part_range<T: DaoType>(&mut self, frame: u64, packet_id: u16, timeout: Option<Duration>,
+                                       spin_ns: i64)
+                                       -> Result<Option<(Part<'_, T>, std::ops::Range<usize>)>, i8> {
+        let range = match self.part_range(packet_id)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        Ok(Some((self.wait_part::<T>(frame, packet_id, timeout, spin_ns)?, range)))
     }
 
     fn part<T>(&self, r: i32, ptr: *mut c_void) -> Result<Part<'_, T>, i8> {

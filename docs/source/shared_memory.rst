@@ -363,6 +363,12 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
                               const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
    int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
+   int_fast8_t daoShmSetPartLayout(IMAGE *image, const uint32_t *start, uint32_t nPackets);
+   int_fast8_t daoShmSetPartLayoutUniform(IMAGE *image, uint32_t nPackets, uint32_t firstId);
+   int_fast8_t daoShmGetPartRange(IMAGE *image, uint16_t packetId, uint32_t *position, uint32_t *nbVal);
+   int_fast8_t daoShmWaitPartRange(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                                   const struct timespec *timeout, int64_t spin_ns, void **segment_ptr,
+                                   uint32_t *position, uint32_t *nbVal);
 
    // Wait for updates
    int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb);
@@ -471,13 +477,47 @@ Python (``set_data_part``, ``set_data_part_finalize``, ``wait_part``, ``check_pa
 
 Notes:
 
-* A packet is announced by its first ``daoShmSetDataPart`` call of the frame. A writer that writes a packet in several
-  calls (line by line) announces it at its first line: write a packet in one call, or have readers wait for the next
-  packet before using the last lines of the current one.
+* Without a packet table (below), a packet is announced by its first ``daoShmSetDataPart`` call of the frame: a writer
+  that writes a packet in several calls (line by line) announces it at its first line. With a table, it is announced by
+  the write that reaches its end.
 * The writer only makes a system call when a reader sleeps on the packet, never for spinning readers. On macOS and
   Windows a sleeping reader polls (every 20 us on macOS).
 * While a reader sleeps, the top bit (``DAO_PART_WAITER``) of ``md.lastNbArray[packet]`` is set: code reading that array
   directly masks it (``md.lastNbArray[k] & ~DAO_PART_WAITER``).
 * A SHM never written by parts holds frame number 0 for every packet: a writer starting at frame 0 makes the first
   frame look ready before it is written. Start at 1.
-* GPU SHMs do not support partial writes, and ``daoShmNetd`` replicates whole frames only.
+* GPU SHMs do not support partial writes, and ``daoShmNetd`` replicates whole frames only (not the packet table).
+
+Packet table
+^^^^^^^^^^^^
+
+``daoShmWaitPart`` tells *when* a packet is there, not *where* it is in the frame. The writer can describe it in the SHM
+header, once (and again between two frames when the geometry changes: ROI, lines per packet): packet ``id`` covers the
+elements ``[start[id], start[id+1])`` of the frame. Packets may have any size, be in any order in the frame, and be
+numbered from 0 or 1 (an id with nothing in it has ``start[id] == start[id+1]``).
+
+.. code-block:: c
+
+   // writer
+   uint32_t start[nPackets + 1];                      // element offsets, not decreasing
+   daoShmSetPartLayout(image, start, nPackets);       // ids 0 .. nPackets-1
+   daoShmSetPartLayoutUniform(image, 30, 1);          // or: 30 equal packets, ids 1 .. 30
+
+   // reader: the packet and where it is
+   uint32_t pos, nb;
+   int r = daoShmWaitPartRange(image, frame, id, &deadline, spinNs, &frameStart, &pos, &nb);
+   // r == DAO_NOTREADY at once: the SHM has no packet table, read whole frames
+   // the packet: elements pos .. pos + nb - 1 of frameStart
+
+``daoShmGetPartRange(image, id, &pos, &nb)`` gives the range alone (``DAO_NOTREADY``: no table), ``daoShmInfo`` the
+number of packets of the table (``part_count``). With a table, ``daoShmSetDataPart`` announces a packet when a write reaches
+its end, so a camera may write a packet line by line. A SHM without a table works as before: whole frames, or
+``daoShmWaitPart`` without positions.
+
+Python: ``shm.set_part_layout(start)``, ``shm.set_part_layout_uniform(n, first_id)``, ``shm.get_part_range(id)``
+(``None``: no table), ``shm.wait_part_range(frame, id, timeout, spin_ns)`` (``(result, view, pos, nb)``). Rust:
+``set_part_layout``, ``set_part_layout_uniform``, ``part_range`` (``Option<Range>``), ``wait_part_range``.
+
+The table is in ``IMAGE_METADATA`` (``partCount``, ``partStart``, about 8 KB per FIFO slot): SHM layout 3 (Linux, Windows),
+4 (macOS). SHMs and programs of the previous layout are refused with a message ("recreate it, or rebuild this
+program"): rebuild every program against this daoBase and recreate the SHMs.

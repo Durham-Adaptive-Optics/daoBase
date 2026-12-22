@@ -1124,10 +1124,14 @@ int_fast8_t daoShmSetDataQuiet(IMAGE *image, void *im, uint32_t nbVal)
 static size_t shm_atype_size(uint8_t atype);
 
 #if defined(_MSC_VER)
+#define PART_COUNT_LOAD(p)  ((uint32_t)InterlockedCompareExchange((volatile LONG *)(p), 0, 0))
+#define PART_COUNT_STORE(p, v) InterlockedExchange((volatile LONG *)(p), (LONG)(v))
 #define PART_LOAD(p)        ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(p), 0, 0))
 #define PART_XCHG(p, v)     ((uint64_t)InterlockedExchange64((volatile LONG64 *)(p), (LONG64)(v)))
 #define PART_CAS(p, o, n)   ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(p), (LONG64)(n), (LONG64)(o)) == (o))
 #else
+#define PART_COUNT_LOAD(p)  __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define PART_COUNT_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define PART_LOAD(p)        __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define PART_XCHG(p, v)     __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
 #define PART_CAS(p, o, n)   __atomic_compare_exchange_n((p), &(uint64_t){ (o) }, (n), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
@@ -1404,6 +1408,159 @@ int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId
     return r;
 }
 
+/* ----------------------------------------------------------------------
+ * Packet table (md[0].partCount, md[0].partStart): where each packet of a
+ * frame written in parts is. Set by the writer, read by the readers; a SHM
+ * without a table (partCount = 0) is read by whole frames or with
+ * daoShmWaitPart, as before.
+ * ---------------------------------------------------------------------- */
+
+/**
+ * @brief Describe the packets of the frames: packet id covers the elements
+ * [start[id], start[id+1]) of a frame
+ *
+ * Call it once before writing parts, and again when the geometry changes,
+ * between two frames. Packets may have any size and be in any order in the
+ * frame; ids with nothing in them have start[id] == start[id+1] (e.g. id 0
+ * for a writer that numbers its packets from 1). With a table,
+ * daoShmSetDataPart announces a packet when a write reaches its end, so a
+ * writer may write a packet in several calls (line by line).
+ *
+ * @param image     SHM written in parts (not a GPU SHM)
+ * @param start     nPackets + 1 element offsets, not decreasing, the last one
+ *                  at most the number of elements of a frame
+ * @param nPackets  packet ids 0 .. nPackets-1 (at most DAO_PART_MAX); 0
+ *                  removes the table
+ * @return DAO_SUCCESS or DAO_ERROR (bad table: nothing changed)
+ */
+int_fast8_t daoShmSetPartLayout(IMAGE *image, const uint32_t *start, uint32_t nPackets)
+{
+    uint32_t k;
+
+    if (!image || !image->md || daoShmIsGpu(image) || nPackets > DAO_PART_MAX
+        || (nPackets > 0 && !start))
+    {
+        daoError("%s: bad packet table (%u packets, at most %d)\n", image && image->md ? image->name : "?",
+            nPackets, DAO_PART_MAX);
+        return DAO_ERROR;
+    }
+    for (k = 0; k < nPackets; k++)
+    {
+        if (start[k + 1] < start[k])
+        {
+            daoError("%s: packet table not increasing at packet %u\n", image->name, k);
+            return DAO_ERROR;
+        }
+    }
+    if (nPackets > 0 && start[nPackets] > image->md[0].nelement)
+    {
+        daoError("%s: packet table ends at %u, past the %lu elements of a frame\n", image->name,
+            start[nPackets], (unsigned long)image->md[0].nelement);
+        return DAO_ERROR;
+    }
+
+    // readers see either no table or the whole new one
+    PART_COUNT_STORE(&image->md[0].partCount, 0);
+    for (k = 0; k <= nPackets && nPackets > 0; k++)
+    {
+        image->md[0].partStart[k] = start[k];
+    }
+    PART_COUNT_STORE(&image->md[0].partCount, nPackets);
+    return DAO_SUCCESS;
+}
+
+/**
+ * @brief daoShmSetPartLayout for a frame cut in nPackets packets of (about)
+ * the same size, in order
+ *
+ * @param image     SHM written in parts
+ * @param nPackets  number of packets of a frame (0 removes the table)
+ * @param firstId   id of the first packet: 0 or 1 (writers number from either)
+ * @return DAO_SUCCESS or DAO_ERROR
+ */
+int_fast8_t daoShmSetPartLayoutUniform(IMAGE *image, uint32_t nPackets, uint32_t firstId)
+{
+    uint32_t start[DAO_PART_MAX + 1];
+    uint32_t k;
+
+    if (!image || !image->md || (uint64_t)firstId + nPackets > DAO_PART_MAX)
+    {
+        daoError("bad uniform packet table (%u packets from id %u, at most %d ids)\n", nPackets, firstId,
+            DAO_PART_MAX);
+        return DAO_ERROR;
+    }
+    if (nPackets == 0)
+    {
+        return daoShmSetPartLayout(image, NULL, 0);
+    }
+    for (k = 0; k <= firstId; k++)
+    {
+        start[k] = 0;
+    }
+    for (k = 1; k <= nPackets; k++)
+    {
+        start[firstId + k] = (uint32_t)((uint64_t)image->md[0].nelement * k / nPackets);
+    }
+    return daoShmSetPartLayout(image, start, firstId + nPackets);
+}
+
+/**
+ * @brief Where packet packetId is in a frame (packet table)
+ *
+ * @param image     opened SHM
+ * @param packetId  packet id
+ * @param position  set to its first element in the frame
+ * @param nbVal     set to its number of elements (0: an unused id)
+ * @return DAO_SUCCESS, DAO_NOTREADY (the SHM has no packet table: read whole
+ *         frames) or DAO_ERROR (id past the table)
+ */
+int_fast8_t daoShmGetPartRange(IMAGE *image, uint16_t packetId, uint32_t *position, uint32_t *nbVal)
+{
+    if (!image || !image->md)
+    {
+        return DAO_ERROR;
+    }
+    uint32_t count = PART_COUNT_LOAD(&image->md[0].partCount);
+    if (count == 0)
+    {
+        return DAO_NOTREADY;
+    }
+    if (packetId >= count)
+    {
+        return DAO_ERROR;
+    }
+    uint32_t a = image->md[0].partStart[packetId];
+    uint32_t b = image->md[0].partStart[packetId + 1];
+    if (position)
+    {
+        *position = a;
+    }
+    if (nbVal)
+    {
+        *nbVal = b - a;
+    }
+    return DAO_SUCCESS;
+}
+
+/**
+ * @brief daoShmWaitPart, also giving where the packet is in the frame
+ * (daoShmGetPartRange)
+ *
+ * @return as daoShmWaitPart, or DAO_NOTREADY at once when the SHM has no
+ *         packet table (read whole frames instead)
+ */
+int_fast8_t daoShmWaitPartRange(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                                const struct timespec *timeout, int64_t spin_ns, void **segment_ptr,
+                                uint32_t *position, uint32_t *nbVal)
+{
+    int_fast8_t r = daoShmGetPartRange(image, packetId, position, nbVal);
+    if (r != DAO_SUCCESS)
+    {
+        return r;
+    }
+    return daoShmWaitPart(image, frameNumber, packetId, timeout, spin_ns, segment_ptr);
+}
+
 /*
  * The image is send to the shared memory.
  * No release of semaphore since it is a part write
@@ -1472,7 +1629,14 @@ int_fast8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t p
     // written but cannot be waited for
     if (packetId < DAO_PART_MAX)
     {
-        part_publish(&image->md[writing_idx].lastNbArray[packetId], frameNumber);
+        // with a packet table, a packet written in several calls (line by
+        // line) is announced by the write that reaches its end, not the first
+        uint32_t count = PART_COUNT_LOAD(&image->md[0].partCount);
+        if (packetId >= count
+            || (uint64_t)position + nbVal >= image->md[0].partStart[packetId + 1])
+        {
+            part_publish(&image->md[writing_idx].lastNbArray[packetId], frameNumber);
+        }
     }
     else
     {
@@ -3909,6 +4073,7 @@ int_fast8_t daoShmInfo(const char *name, DAO_SHM_INFO *info)
     info->gpu_device = info->gpu ? hdr.gpu_device : 0;
     info->gpu_size = info->gpu ? hdr.gpu_size : 0;
     info->file_size = (uint64_t) size;
+    info->part_count = hdr.partCount;
     return DAO_SUCCESS;
 }
 

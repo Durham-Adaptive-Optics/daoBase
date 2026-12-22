@@ -83,9 +83,9 @@ extern "C" {
  * earlier releases (80-byte name first) counts as version 1. */
 #define DAO_SHM_MAGIC          0x4D485344u   /**< 'DSHM' */
 #ifdef __APPLE__
-#define DAO_SHM_LAYOUT_VERSION 3u   /* 3: 16 semaphore counters (IMAGE_NB_SEMAPHORE), not 10 */
+#define DAO_SHM_LAYOUT_VERSION 4u   /* 3: 16 semaphore counters (IMAGE_NB_SEMAPHORE), not 10; 4: packet table */
 #else
-#define DAO_SHM_LAYOUT_VERSION 2u   /* the semaphore counters exist on macOS only */
+#define DAO_SHM_LAYOUT_VERSION 3u   /* the semaphore counters exist on macOS only; 3: packet table */
 #endif
 
 #define DAO_SUCCESS     0
@@ -94,8 +94,9 @@ extern "C" {
 #define DAO_OVERWRITE   -2
 #define DAO_NOTREADY    -3
 
-/** md.lastNbArray entries: packets below it can be waited for (daoShmWaitPart);
- * daoShmSetDataPart writes the packets past it without announcing them */
+/** md.lastNbArray entries: packets below it can be waited for (daoShmWaitPart)
+ * and described in the packet table (md.partStart); daoShmSetDataPart writes
+ * the packets past it without announcing them */
 #define DAO_PART_MAX    2024
 /** Set in md.lastNbArray[packet] while a reader sleeps in daoShmWaitPart:
  * the writer only wakes readers when it is set (one syscall per packet that
@@ -385,6 +386,13 @@ extern "C"
         uint64_t gpu_size;              /**< bytes allocated on the GPU (rounded to its granularity)    */
         uint64_t gpu_id;                /**< unique id of the allocation, matched against daoGpuShmd    */
 
+        // Packet table (daoShmSetPartLayout), meaningful in md[0] only: where
+        // each packet of a frame written in parts is. Packet id covers the
+        // elements [partStart[id], partStart[id+1]) of the frame. partCount = 0:
+        // no table (packets announced at their first write, positions unknown).
+        uint32_t partCount;             /**< packets described: ids 0 .. partCount-1            */
+        uint32_t partStart[DAO_PART_MAX + 1];   /**< element offset of each packet in the frame  */
+
         #ifdef DATA_PACKED
     } __attribute__((__packed__)) IMAGE_METADATA;
     #else
@@ -553,6 +561,7 @@ extern "C"
         int32_t  gpu_device;
         uint64_t gpu_size;               /**< payload bytes on the GPU                     */
         uint64_t file_size;              /**< bytes of the file                            */
+        uint32_t part_count;             /**< packets in its packet table (0: none)        */
     } DAO_SHM_INFO;
 
     #ifdef __cplusplus
@@ -606,6 +615,14 @@ extern "C" {
         const struct timespec* timeout, int64_t spin_ns, void** segment_ptr);
     DLL_EXPORT int_fast8_t daoShmCheckPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
         void** segment_ptr);
+    // packet table: where each packet is (writer sets it, readers get the range)
+    DLL_EXPORT int_fast8_t daoShmSetPartLayout(IMAGE* image, const uint32_t* start, uint32_t nPackets);
+    DLL_EXPORT int_fast8_t daoShmSetPartLayoutUniform(IMAGE* image, uint32_t nPackets, uint32_t firstId);
+    DLL_EXPORT int_fast8_t daoShmGetPartRange(IMAGE* image, uint16_t packetId, uint32_t* position,
+        uint32_t* nbVal);
+    DLL_EXPORT int_fast8_t daoShmWaitPartRange(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
+        const struct timespec* timeout, int64_t spin_ns, void** segment_ptr, uint32_t* position,
+        uint32_t* nbVal);
     DLL_EXPORT int_fast8_t daoShmCombine(IMAGE** imageCube, IMAGE* image, int nbChannel, int nbVal);
 
     // read

@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
 #include <string>
@@ -132,12 +133,20 @@ TEST(ShmPart, WaitTimesOut)
 /**
  * @brief A writer process sends NFRAMES frames of NPKT packets (8 lines
  * each, line by line like a camera readout, 200 us per packet); the reader
- * waits for each packet (spin_ns as daoShmWaitPart) and checks its content
+ * waits for each packet (spin_ns as daoShmWaitPart) and checks its content.
+ * With table, the SHM has a packet table (ids from 1): the reader takes the
+ * packet's range from it (daoShmWaitPartRange) and checks the last line too,
+ * which the writer writes 20 us after the first: a packet is announced by its
+ * last line, not its first
  */
-static void writerReader(uint32_t fifo, int64_t spin)
+static void writerReader(uint32_t fifo, int64_t spin, bool table = false)
 {
     const uint32_t NFRAMES = 40, LINES = 8, NPKT = PartShm::ROWS / LINES;
-    PartShm s(fifo > 1 ? "pf" : spin == 0 ? "p0" : spin < 0 ? "ps" : "ph", fifo);
+    PartShm s(table ? "pt" : fifo > 1 ? "pf" : spin == 0 ? "p0" : spin < 0 ? "ps" : "ph", fifo);
+    if (table)
+    {
+        ASSERT_EQ(daoShmSetPartLayoutUniform(&s.img, NPKT, 1), DAO_SUCCESS);
+    }
 
     pid_t pid = fork();
     ASSERT_GE(pid, 0);
@@ -163,6 +172,10 @@ static void writerReader(uint32_t fifo, int64_t spin)
                     }
                     daoShmSetDataPart(&w, (char *)line.data(), PartShm::COLS, row * PartShm::COLS,
                         (uint16_t)p, (uint16_t)NPKT, f);
+                    if (table && l == 0)
+                    {
+                        usleep(20);   // the rest of the packet comes later
+                    }
                 }
                 usleep(200);
             }
@@ -181,7 +194,10 @@ static void writerReader(uint32_t fifo, int64_t spin)
         {
             void *seg = NULL;
             struct timespec t = deadline(2.0);
-            int r = daoShmWaitPart(&s.img, f, (uint16_t)p, &t, spin, &seg);
+            uint32_t pos = 0, nb = 0;
+            int r = table
+                ? daoShmWaitPartRange(&s.img, f, (uint16_t)p, &t, spin, &seg, &pos, &nb)
+                : daoShmWaitPart(&s.img, f, (uint16_t)p, &t, spin, &seg);
             if (r == DAO_OVERWRITE)
             {
                 late++;
@@ -194,6 +210,15 @@ static void writerReader(uint32_t fifo, int64_t spin)
             if (((uint16_t *)seg)[row * PartShm::COLS] != (uint16_t)(f * 1000 + row))
             {
                 bad++;
+            }
+            if (table)
+            {
+                uint32_t last = row + LINES - 1;
+                if (pos != row * PartShm::COLS || nb != LINES * PartShm::COLS
+                    || ((uint16_t *)seg)[last * PartShm::COLS] != (uint16_t)(f * 1000 + last))
+                {
+                    bad++;
+                }
             }
         }
     }
@@ -235,4 +260,94 @@ TEST(ShmPart, WriterProcessReaderProcessSpin)
 TEST(ShmPart, WriterProcessReaderProcessSpinThenSleep)
 {
     writerReader(1, 50000);
+}
+
+TEST(ShmPart, WriterProcessReaderProcessTable)
+{
+    writerReader(1, 0, true);
+}
+
+TEST(ShmPart, PacketTable)
+{
+    PartShm s("tbl");
+    const uint32_t N = PartShm::ROWS * PartShm::COLS;
+    uint32_t pos = 0, nb = 0;
+
+    // no table: positions unknown
+    EXPECT_EQ(daoShmGetPartRange(&s.img, 1, &pos, &nb), DAO_NOTREADY);
+    EXPECT_EQ(daoShmWaitPartRange(&s.img, 1, 1, NULL, 0, NULL, &pos, &nb), DAO_NOTREADY);
+
+    // uniform, ids from 1: id 0 is empty
+    ASSERT_EQ(daoShmSetPartLayoutUniform(&s.img, 4, 1), DAO_SUCCESS);
+    EXPECT_EQ(s.img.md[0].partCount, 5u);
+    ASSERT_EQ(daoShmGetPartRange(&s.img, 0, &pos, &nb), DAO_SUCCESS);
+    EXPECT_EQ(nb, 0u);
+    ASSERT_EQ(daoShmGetPartRange(&s.img, 1, &pos, &nb), DAO_SUCCESS);
+    EXPECT_EQ(pos, 0u);
+    EXPECT_EQ(nb, N / 4);
+    ASSERT_EQ(daoShmGetPartRange(&s.img, 4, &pos, &nb), DAO_SUCCESS);
+    EXPECT_EQ(pos + nb, N);
+    EXPECT_EQ(daoShmGetPartRange(&s.img, 5, &pos, &nb), DAO_ERROR);   // past the table
+
+    // any sizes, ids from 0
+    uint32_t start[4] = { 0, 100, 100, 5000 };
+    ASSERT_EQ(daoShmSetPartLayout(&s.img, start, 3), DAO_SUCCESS);
+    ASSERT_EQ(daoShmGetPartRange(&s.img, 2, &pos, &nb), DAO_SUCCESS);
+    EXPECT_EQ(pos, 100u);
+    EXPECT_EQ(nb, 4900u);
+
+    // refused, the table kept
+    uint32_t down[3] = { 0, 200, 100 };
+    EXPECT_EQ(daoShmSetPartLayout(&s.img, down, 2), DAO_ERROR);
+    uint32_t past[2] = { 0, N + 1 };
+    EXPECT_EQ(daoShmSetPartLayout(&s.img, past, 1), DAO_ERROR);
+    EXPECT_EQ(daoShmSetPartLayoutUniform(&s.img, DAO_PART_MAX, 1), DAO_ERROR);
+    EXPECT_EQ(s.img.md[0].partCount, 3u);
+
+    // daoShmInfo sees it
+    DAO_SHM_INFO info;
+    ASSERT_EQ(daoShmInfo(s.path.c_str(), &info), DAO_SUCCESS);
+    EXPECT_EQ(info.part_count, 3u);
+
+    // removed
+    ASSERT_EQ(daoShmSetPartLayout(&s.img, NULL, 0), DAO_SUCCESS);
+    EXPECT_EQ(daoShmGetPartRange(&s.img, 1, &pos, &nb), DAO_NOTREADY);
+}
+
+TEST(ShmPart, PacketAnnouncedAtItsEnd)
+{
+    PartShm s("end");
+    std::vector<uint16_t> line(PartShm::COLS, 3);
+    ASSERT_EQ(daoShmSetPartLayoutUniform(&s.img, PartShm::ROWS / 8, 1), DAO_SUCCESS);   // 8 lines per packet
+
+    // packet 2 = lines 8..15, written line by line: announced by line 15
+    for (uint32_t row = 8; row < 15; row++)
+    {
+        ASSERT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS, row * PartShm::COLS, 2, 30, 1),
+            DAO_SUCCESS);
+        EXPECT_EQ(daoShmCheckPart(&s.img, 1, 2, NULL), DAO_NOTREADY) << "after line " << row;
+    }
+    ASSERT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS, 15 * PartShm::COLS, 2, 30, 1),
+        DAO_SUCCESS);
+    EXPECT_EQ(daoShmCheckPart(&s.img, 1, 2, NULL), DAO_SUCCESS);
+
+    // without a table: announced by its first write, as before
+    ASSERT_EQ(daoShmSetPartLayout(&s.img, NULL, 0), DAO_SUCCESS);
+    ASSERT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS, 16 * PartShm::COLS, 3, 30, 1),
+        DAO_SUCCESS);
+    EXPECT_EQ(daoShmCheckPart(&s.img, 1, 3, NULL), DAO_SUCCESS);
+}
+
+TEST(ShmPart, OldLayoutRefused)
+{
+    {
+        PartShm s("old");
+        s.img.md[0].layout = DAO_SHM_LAYOUT_VERSION - 1;   // as a SHM made by the previous dao
+        msync(s.img.md, sizeof(IMAGE_METADATA), MS_SYNC);
+        IMAGE r{};
+        EXPECT_NE(daoShmOpen(s.path.c_str(), &r), DAO_SUCCESS);
+        DAO_SHM_INFO info;
+        EXPECT_EQ(daoShmInfo(s.path.c_str(), &info), DAO_ERROR);
+        s.img.md[0].layout = DAO_SHM_LAYOUT_VERSION;      // so that its close is normal
+    }
 }

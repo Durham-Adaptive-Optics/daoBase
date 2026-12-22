@@ -213,3 +213,45 @@ fn partial_writes_and_reads() {
     drop(r);
     wipe(p);
 }
+
+#[test]
+fn packet_table() {
+    let p = "/tmp/rsApiTbl.im.shm";
+    wipe(p);
+    let (rows, cols, lines) = (32u32, 16u32, 4u32);
+    let npkt = rows / lines;
+    let mut w = Shm::create::<u16>(p, &[cols, rows]).unwrap();
+    let mut r = Shm::open(p).unwrap();
+
+    assert_eq!(r.part_range(1).unwrap(), None);
+    assert!(r.wait_part_range::<u16>(1, 1, None, 0).unwrap().is_none());
+
+    w.set_part_layout_uniform(npkt, 1).unwrap();
+    assert_eq!(r.part_range(0).unwrap(), Some(0..0));
+    let per = (lines * cols) as usize;
+    assert_eq!(r.part_range(2).unwrap(), Some(per..2 * per));
+    assert_eq!(info(p).unwrap().part_count, npkt + 1);
+
+    // packet 2 written line by line: announced by its last line
+    let line = vec![7u16; cols as usize];
+    for l in 0..lines {
+        assert_eq!(r.check_part::<u16>(3, 2).unwrap(), Part::NotReady);
+        w.set_data_part(&line, (lines + l) * cols, 2, npkt as u16, 3).unwrap();
+    }
+    match r.wait_part_range::<u16>(3, 2, Some(Duration::from_secs(1)), 0).unwrap() {
+        Some((Part::Ready(frame), range)) => {
+            assert_eq!(range, per..2 * per);
+            assert!(frame[range].iter().all(|&v| v == 7));
+        }
+        other => panic!("{:?}", other.map(|(_, r)| r)),
+    }
+
+    w.set_part_layout(&[0, 10, 10, 300]).unwrap();
+    assert_eq!(r.part_range(2).unwrap(), Some(10..300));
+    assert!(w.set_part_layout(&[0, 20, 10]).is_err());
+    w.set_part_layout(&[]).unwrap();
+    assert_eq!(r.part_range(1).unwrap(), None);
+    drop(w);
+    drop(r);
+    wipe(p);
+}

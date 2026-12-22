@@ -42,7 +42,8 @@ walking a multi-slot (FIFO) SHM's history, `get_meta_data`/`get_counter`/
 reader that has fallen behind. `set_data_part`/`set_data_part_finalize`
 write a frame packet by packet (e.g. camera lines), and `wait_part`/
 `check_part` let a reader process each packet while the rest of the frame
-is still being written. See the docstrings in `daoShm.py`.
+is still being written; `set_part_layout`/`get_part_range`/`wait_part_range`
+tell where each packet is in the frame. See the docstrings in `daoShm.py`.
 
 ## Example
 

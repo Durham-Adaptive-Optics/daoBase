@@ -119,6 +119,22 @@ try:
     except ValueError:
         check("...but cannot be waited for", True)
 
+    # packet table (in the SHM header)
+    check("no packet table", r.get_part_range(1) is None and r.wait_part_range(1, 1)[0] == r.DAO_NOTREADY)
+    check("uniform table, ids from 1", r.set_part_layout_uniform(NPKT, 1) == r.DAO_SUCCESS
+          and r.get_part_range(0) == (0, 0) and r.get_part_range(2) == (LINES * COLS, LINES * COLS))
+    check("table seen by shm_info", d.shm_info(P)["part_count"] == NPKT + 1)
+    r.set_data_part(np.full(COLS, 9, np.uint16), LINES * COLS, 2, NPKT, 5)            # first line of packet 2
+    check("packet not announced by its first line", r.check_part(5, 2)[0] == r.DAO_NOTREADY)
+    r.set_data_part(np.full((LINES - 1) * COLS, 9, np.uint16), (LINES + 1) * COLS, 2, NPKT, 5)   # the rest
+    res, view, pos, nb = r.wait_part_range(5, 2, timeout=1)
+    check("announced by its last write, range given", res == r.DAO_SUCCESS and (pos, nb) == (LINES * COLS, LINES * COLS)
+          and (view.flat[pos:pos + nb] == 9).all())
+    check("any table", r.set_part_layout([0, 10, 10, 300]) == r.DAO_SUCCESS and r.get_part_range(2) == (10, 290))
+    check("bad table refused", r.set_part_layout([0, 20, 10]) == r.DAO_ERROR and r.get_part_range(2) == (10, 290))
+    check("table removed", r.set_part_layout([]) == r.DAO_SUCCESS and r.get_part_range(1) is None)
+    r.set_data_part_finalize()
+
     # writer process, reader here: every packet, in order, with its data
     late, bad, load = run(10, [0])           # frame numbers above the ones used above
     check(f"sleeping reader: {FRAMES * NPKT} packets, right data (late {late}, bad {bad})", bad == 0 and late == 0)
