@@ -113,7 +113,10 @@ try {
         "$DaoRoot\bin",
         "$InstallDir\protobuf\bin",
         "$InstallDir\pkg-config-lite\bin",
-        "$InstallDir\miniconda3\Scripts"
+        "$InstallDir\pkg-config\bin",
+        "$InstallDir\miniconda3\Scripts",
+        "$InstallDir\miniconda3\Library\bin",
+        "$InstallDir\miniconda3"
     )
     Clean-EnvironmentPath -VariableName "PATH" -PathsToRemove $pathsToRemove
     
@@ -124,7 +127,9 @@ try {
     # Clean PKG_CONFIG_PATH
     $pkgConfigPathsToRemove = @(
         "$DaoRoot\lib\pkgconfig",
-        "$InstallDir\pkg-config\lib"
+        "$InstallDir\lib\pkgconfig",
+        "$InstallDir\pkg-config\lib",
+        "$InstallDir\miniconda3\Library\lib\pkgconfig"
     )
     Clean-EnvironmentPath -VariableName "PKG_CONFIG_PATH" -PathsToRemove $pkgConfigPathsToRemove
     

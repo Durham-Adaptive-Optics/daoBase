@@ -271,117 +271,58 @@ To clean the documentation build:
 Windows Installation
 ====================
 
-These instructions explain how to build and install daoBase on Windows using the Waf script.
+daoBase builds natively on Windows with MSVC. The full instructions, including the manual installation of each
+dependency and a troubleshooting list, are in ``windows-build.md`` at the top of the daoBase repository; under WSL,
+follow the Linux instructions instead.
 
-Prerequisites
--------------
+Dependencies
+------------
 
-You must ensure the following software is installed:
+Required: Visual Studio Build Tools 2022 (C++ workload), ZeroMQ 4.3.5, Protocol Buffers 3.20.0, yaml-cpp (0.8 or later),
+pkg-config, Python 3 with numpy (Miniconda), Waf 2.0.26.
 
-- **Microsoft Visual Studio**: Download from https://visualstudio.microsoft.com/downloads/
-- **Protocol Buffers v3.20.0**: Download "protobuf-cpp-3.20.0" from https://github.com/protocolbuffers/protobuf/releases/tag/v3.20.0
-- **ZeroMQ**: Download source from https://github.com/zeromq/libzmq
-- **pkg-config**: Use pkg-config-lite 0.28-1 from https://sourceforge.net/projects/pkgconfiglite/files/
+Optional: libzstd (``daoShmNetd --compress``), Rust with LLVM's ``libclang.dll`` (the Rust binding; ``--without-rust``
+skips it), Node.js / node-gyp, MATLAB or Octave.
 
-Building Protocol Buffers
---------------------------
+Automated installation
+----------------------
 
-1. Extract the Protocol Buffers source code
-2. Open Visual Studio "x64 Native Tools" command prompt in the extracted directory
-3. Run the following commands:
+In PowerShell run as Administrator, from the daoBase folder:
 
-.. code-block:: batch
+.. code-block:: powershell
 
-   cd cmake
-   mkdir build
-   cd build
-   cmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=C:\path\to\protobuf\install ..
-   nmake
+   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+   .\install-windows-deps.ps1          # -InstallDir, -DaoRoot, -DaoData to change the locations
 
-pkg-config Setup
------------------
-
-Create pkg-config files manually for the dependencies. 
-
-For Protocol Buffers, create ``protobuf.pc``:
-
-.. code-block:: ini
-
-   prefix=C:/path/to/protobuf
-   exec_prefix=${prefix}/cmake/build
-   libdir=${prefix}/cmake/build
-   includedir=${prefix}/src
-
-   Name: protobuf
-   Description: Protocol Buffers
-   Version: 3.20.0
-   Cflags: -I${includedir}
-   Libs: -L${libdir} -llibprotobuf
-
-For ZeroMQ, create ``zmq.pc``:
-
-.. code-block:: ini
-
-   prefix=C:/path/to/zeromq/cmake-build
-   exec_prefix=${prefix}
-   libdir=${prefix}/lib
-   includedir=${prefix}/include
-
-   Name: libzmq
-   Description: 0MQ c++ library
-   Version: 4.3.5
-   Libs: -L${libdir} -lzmq
-   Libs.private: -lstdc++
-   Cflags: -I${includedir}
-
-Save both files in a dedicated folder for later use.
-
-Python Setup (Windows)
------------------------
-
-1. Download and install Miniconda from https://docs.anaconda.com/miniconda/
-2. Open "Anaconda Prompt (miniconda3)" from the Start Menu
-3. Install required packages:
-
-.. code-block:: batch
-
-   pip install zmq protobuf==3.20.0 astropy python-statemachine statemachine redis sphinx screeninfo
-
-Waf Installation
------------------
-
-Download Waf from https://waf.io/waf-2.0.26 and place it in a suitable location.
-
-Environment Variables (Windows)
---------------------------------
-
-Set these variables in the Miniconda command prompt (create a .bat file for convenience):
-
-.. code-block:: batch
-
-   set DAOROOT=C:\path\to\your\DAOROOT
-   set DAODATA=C:\path\to\your\DAODATA
-   set PATH=%PATH%;%DAOROOT%\bin;C:\path\to\protobuf\bin
-   set PYTHONPATH=%PYTHONPATH%;%DAOROOT%\python
-   set PKG_CONFIG_PATH=%PKG_CONFIG_PATH%;%DAOROOT%\lib\pkgconfig;C:\path\to\pkg-config\folder
+It builds ZeroMQ and Protocol Buffers, installs pkg-config, Miniconda with the Python packages, yaml-cpp (conda-forge)
+and Waf in ``C:\daoBase-deps``, and sets ``DAOROOT``, ``DAODATA``, ``PATH``, ``PYTHONPATH`` and ``PKG_CONFIG_PATH`` for
+the user (``PKG_CONFIG_PATH`` includes ``miniconda3\Library\lib\pkgconfig`` for yaml-cpp, ``PATH``
+``miniconda3\Library\bin`` for its DLL). Open a new terminal afterwards, or load ``C:\daoBase-deps\setup-dao-env.ps1``
+(PowerShell) / ``setup-dao-env.bat`` (CMD). Running the script again skips what is already installed.
 
 Building on Windows
---------------------
+-------------------
 
-.. code-block:: batch
+Waf is a Python script: run it with ``python`` and its path. In PowerShell the environment variable is
+``$env:DAOROOT`` (``$DAOROOT`` is an empty PowerShell variable):
 
-   python waf configure --prefix=%DAOROOT%
-   python waf
-   python waf install
+.. code-block:: powershell
+
+   python "C:\daoBase-deps\waf-2.0.26" configure --prefix=$env:DAOROOT
+   python "C:\daoBase-deps\waf-2.0.26"
+   python "C:\daoBase-deps\waf-2.0.26" install
+
+In CMD, use ``--prefix=%DAOROOT%``. If ``configure`` does not find MSVC, run from the "x64 Native Tools Command Prompt
+for VS 2022".
 
 Windows Limitations
 -------------------
 
-- Documentation building is not currently supported on Windows
-- Address sanitization is not available
-- Unit tests are not yet ported to Windows
-- libdaoProto compilation is not yet supported
-- Cannot overwrite shared memory files that are in use by other processes
+- The documentation and the unit tests (``waf --test``) are not built on Windows; the address sanitiser is not available.
+- A SHM cannot be created over a file still open in another process.
+- ``daoShmNetd`` has no compression without libzstd (it still exchanges raw frames with compressing services).
+- Partial reads (``daoShmWaitPart``) with ``spin_ns = 0`` poll instead of sleeping.
+- libdaoNuma is Linux only.
 
 Troubleshooting
 ===============
