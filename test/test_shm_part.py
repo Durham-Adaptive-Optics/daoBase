@@ -52,11 +52,11 @@ def wipe():
             pass
 
 
-WRITER = f"""
-import time, numpy as np, daoShm as d
+WRITER = """
+import sys, time, numpy as np, daoShm as d
 w = d.shm('{P}')
 time.sleep(0.2)
-for f in range(10, 10 + {FRAMES}):
+for f in range({F0}, {F0} + {FRAMES}):
     for p in range(1, {NPKT} + 1):
         for l in range({LINES}):
             row = (p - 1) * {LINES} + l
@@ -64,6 +64,33 @@ for f in range(10, 10 + {FRAMES}):
         time.sleep(0.001)
     w.set_data_part_finalize()
 """
+
+
+def run(f0, spins):
+    """A writer process sends FRAMES frames from frame f0; the reader waits for
+    each packet, frame f with spin_ns spins[f % len(spins)].
+    Returns (late, bad, reader CPU fraction)."""
+    code = WRITER.format(P=P, F0=f0, FRAMES=FRAMES, NPKT=NPKT, LINES=LINES, COLS=COLS)
+    w = subprocess.Popen([sys.executable, "-c", code], env=ENV)
+    bad = late = 0
+    c0 = time.process_time()
+    t0 = time.time()
+    for f in range(f0, f0 + FRAMES):
+        for p in range(1, NPKT + 1):
+            res, view = r.wait_part(f, p, timeout=5, spin_ns=spins[f % len(spins)])
+            if res == r.DAO_OVERWRITE:
+                late += 1
+                continue
+            if res != r.DAO_SUCCESS:
+                bad += 1
+                continue
+            row = (p - 1) * LINES
+            bad += int(view[row, 0] != f * 100 + row)
+    load = (time.process_time() - c0) / (time.time() - t0)
+    w.wait()
+    check("writer process exited", w.returncode == 0)
+    return late, bad, load
+
 
 try:
     wipe()
@@ -93,29 +120,13 @@ try:
         check("...but cannot be waited for", True)
 
     # writer process, reader here: every packet, in order, with its data
-    w = subprocess.Popen([sys.executable, "-c", WRITER], env=ENV)
-    bad = late = 0
-    c0 = time.process_time()
-    t0 = time.time()
-    for f in range(10, 10 + FRAMES):      # frame numbers above the ones used above
-        for p in range(1, NPKT + 1):
-            res, view = r.wait_part(f, p, timeout=5)
-            if res == r.DAO_OVERWRITE:
-                late += 1
-                continue
-            if res != r.DAO_SUCCESS:
-                bad += 1
-                continue
-            row = (p - 1) * LINES
-            bad += int(view[row, 0] != f * 100 + row)
-    wall = time.time() - t0
-    cpu = time.process_time() - c0
-    w.wait()
-    check("writer process exited", w.returncode == 0)
-    check(f"{FRAMES * NPKT} packets read, right data (late {late}, bad {bad})", bad == 0 and late == 0)
-    print("reader CPU %.0f %% over %.2f s" % (100 * cpu / wall, wall))
+    late, bad, load = run(10, [0])           # frame numbers above the ones used above
+    check(f"sleeping reader: {FRAMES * NPKT} packets, right data (late {late}, bad {bad})", bad == 0 and late == 0)
+    print("sleeping reader CPU %.0f %%" % (100 * load))
     if sys.platform.startswith("linux"):
-        check("reader sleeps between packets", cpu / wall < 0.5)
+        check("reader sleeps between packets", load < 0.5)
+    late, bad, load = run(10 + FRAMES, [0, -1, 50000])   # sleep, spin, spin then sleep
+    check(f"spin_ns 0 / -1 / 50000: {FRAMES * NPKT} packets, right data (late {late}, bad {bad})", bad == 0 and late == 0)
 finally:
     wipe()
 

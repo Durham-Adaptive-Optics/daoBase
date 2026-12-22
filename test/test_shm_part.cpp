@@ -72,7 +72,7 @@ TEST(ShmPart, RejectsOutOfRange)
     line[0] = 42;
     EXPECT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS, 0, DAO_PART_MAX, 1, 1), DAO_SUCCESS);
     EXPECT_EQ(s.img.array.UI16[0], 42);
-    EXPECT_EQ(daoShmWaitPart(&s.img, 1, DAO_PART_MAX, NULL, NULL), DAO_ERROR);
+    EXPECT_EQ(daoShmWaitPart(&s.img, 1, DAO_PART_MAX, NULL, 0, NULL), DAO_ERROR);
     EXPECT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS,
         PartShm::ROWS * PartShm::COLS - 10, 1, 1, 1), DAO_ERROR);
     EXPECT_EQ(daoShmCheckPart(&s.img, 1, DAO_PART_MAX, NULL), DAO_ERROR);
@@ -99,7 +99,7 @@ TEST(ShmPart, CheckReadyThenOverwritten)
     // frame 6 rewrites packet 1: frame 5's packet 1 is gone
     ASSERT_EQ(daoShmSetDataPart(&s.img, (char *)line.data(), PartShm::COLS, 0, 1, 2, 6), DAO_SUCCESS);
     EXPECT_EQ(daoShmCheckPart(&s.img, 5, 1, NULL), DAO_OVERWRITE);
-    EXPECT_EQ(daoShmWaitPart(&s.img, 5, 1, NULL, NULL), DAO_OVERWRITE);
+    EXPECT_EQ(daoShmWaitPart(&s.img, 5, 1, NULL, 0, NULL), DAO_OVERWRITE);
     EXPECT_EQ(daoShmCheckPart(&s.img, 7, 1, NULL), DAO_NOTREADY);
 }
 
@@ -108,10 +108,20 @@ TEST(ShmPart, WaitTimesOut)
     PartShm s("timeout");
     struct timespec t = deadline(0.05);
     double t0 = now();
-    EXPECT_EQ(daoShmWaitPart(&s.img, 1, 3, &t, NULL), DAO_TIMEOUT);
+    EXPECT_EQ(daoShmWaitPart(&s.img, 1, 3, &t, 0, NULL), DAO_TIMEOUT);
     double dt = now() - t0;
     EXPECT_GE(dt, 0.045);
     EXPECT_LT(dt, 0.5);
+    // spinning only, and spinning past the deadline: the deadline wins
+    for (int64_t spin : { (int64_t)-1, (int64_t)1000000000 })
+    {
+        t = deadline(0.02);
+        t0 = now();
+        EXPECT_EQ(daoShmWaitPart(&s.img, 1, 3, &t, spin, NULL), DAO_TIMEOUT);
+        dt = now() - t0;
+        EXPECT_GE(dt, 0.018);
+        EXPECT_LT(dt, 0.2);
+    }
     // the waiter flag it left is not part of the frame number
     EXPECT_EQ(daoShmCheckPart(&s.img, 0, 3, NULL), DAO_SUCCESS);
 }
@@ -119,9 +129,9 @@ TEST(ShmPart, WaitTimesOut)
 /**
  * @brief A writer process sends NFRAMES frames of NPKT packets (8 lines
  * each, line by line like a camera readout, 200 us per packet); the reader
- * waits for each packet and checks its content, without spinning
+ * waits for each packet (spin_ns as daoShmWaitPart) and checks its content
  */
-static void writerReader(uint32_t fifo)
+static void writerReader(uint32_t fifo, int64_t spin)
 {
     const uint32_t NFRAMES = 40, LINES = 8, NPKT = PartShm::ROWS / LINES;
     PartShm s(fifo > 1 ? "procfifo" : "proc", fifo);
@@ -168,7 +178,7 @@ static void writerReader(uint32_t fifo)
         {
             void *seg = NULL;
             struct timespec t = deadline(2.0);
-            int r = daoShmWaitPart(&s.img, f, (uint16_t)p, &t, &seg);
+            int r = daoShmWaitPart(&s.img, f, (uint16_t)p, &t, spin, &seg);
             if (r == DAO_OVERWRITE)
             {
                 late++;
@@ -194,9 +204,10 @@ static void writerReader(uint32_t fifo)
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     EXPECT_EQ(bad, 0u);
     EXPECT_EQ(late, 0u);
-    printf("fifo %u: %u packets in %.3f s, reader CPU %.1f %%\n", fifo, NFRAMES * NPKT, wall, 100.0 * cpu / wall);
+    printf("fifo %u spin %lld: %u packets in %.3f s, reader CPU %.1f %%\n", fifo, (long long)spin,
+        NFRAMES * NPKT, wall, 100.0 * cpu / wall);
 #if defined(__linux__)
-    if (fifo == 1)
+    if (fifo == 1 && spin == 0)
     {
         EXPECT_LT(cpu / wall, 0.5);   // sleeps between packets instead of spinning
     }
@@ -205,10 +216,20 @@ static void writerReader(uint32_t fifo)
 
 TEST(ShmPart, WriterProcessReaderProcess)
 {
-    writerReader(1);
+    writerReader(1, 0);
 }
 
 TEST(ShmPart, WriterProcessReaderProcessFifo)
 {
-    writerReader(4);
+    writerReader(4, 0);
+}
+
+TEST(ShmPart, WriterProcessReaderProcessSpin)
+{
+    writerReader(1, -1);
+}
+
+TEST(ShmPart, WriterProcessReaderProcessSpinThenSleep)
+{
+    writerReader(1, 50000);
 }

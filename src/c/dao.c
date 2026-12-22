@@ -1210,22 +1210,54 @@ int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetI
 }
 
 /**
+ * @brief Busy-wait hint to the CPU (lets the other hyperthread run, saves power)
+ */
+static inline void part_cpu_relax(void)
+{
+#if defined(_MSC_VER)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+/**
+ * @brief CLOCK_REALTIME in ns (the clock of the daoShmWaitPart deadline)
+ */
+static int64_t part_now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/**
  * @brief Wait until packet packetId of frame frameNumber is in the SHM, to
  * process a frame while the camera is still reading it out
  *
- * On Linux the thread sleeps (futex) until the writer announces the packet;
- * elsewhere it polls every 20 us.
+ * How it waits is chosen by spin_ns:
+ *  - 0: sleep at once. On Linux the thread sleeps on a futex until the writer
+ *    announces the packet (a few us to wake up, no CPU); elsewhere it polls
+ *    every 20 us.
+ *  - -1: spin until the packet is there or the deadline: lowest latency
+ *    (hundreds of ns), one core at 100 %.
+ *  - N > 0: spin up to N ns, then sleep as with 0: spin latency while packets
+ *    follow each other within N ns (a frame being read out), no CPU between
+ *    frames.
  *
  * @param image          opened SHM
  * @param frameNumber    frame number given to daoShmSetDataPart
  * @param packetId       packet given to daoShmSetDataPart (< DAO_PART_MAX)
  * @param timeout        absolute CLOCK_REALTIME deadline, NULL to wait forever
+ * @param spin_ns        time to spin before sleeping: 0, -1 (never sleep) or N ns
  * @param segment_ptr    as in daoShmCheckPart
  * @return DAO_SUCCESS, DAO_TIMEOUT, DAO_OVERWRITE (the writer is already past
  *         this packet: the reader is a frame late) or DAO_ERROR
  */
 int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
-                           const struct timespec *timeout, void **segment_ptr)
+                           const struct timespec *timeout, int64_t spin_ns, void **segment_ptr)
 {
     if (!image || !image->md || packetId >= DAO_PART_MAX || daoShmIsGpu(image))
     {
@@ -1233,30 +1265,47 @@ int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId
     }
     frameNumber &= ~DAO_PART_WAITER;
 
-    for (;;)
-    {
-        uint32_t slot;
-        int_fast8_t r = part_find(image, frameNumber, packetId, &slot);
-        if (r == DAO_SUCCESS)
-        {
-            if (segment_ptr)
-            {
-                *segment_ptr = part_slot_ptr(image, slot);
-            }
-            return DAO_SUCCESS;
-        }
-        if (r != DAO_NOTREADY)
-        {
-            return r;
-        }
+    int64_t deadline_ns = timeout
+        ? (int64_t)timeout->tv_sec * 1000000000LL + timeout->tv_nsec
+        : INT64_MAX;
+    uint32_t slot = 0;
+    int_fast8_t r = part_find(image, frameNumber, packetId, &slot);
 
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
+    // spin phase: no syscall, the writer is not asked to wake us
+    if (r == DAO_NOTREADY && spin_ns != 0)
+    {
+        int64_t spin_end = spin_ns < 0 ? INT64_MAX : part_now_ns() + spin_ns;
+        uint32_t i;
+        for (i = 1; ; i++)
+        {
+            part_cpu_relax();
+            r = part_find(image, frameNumber, packetId, &slot);
+            if (r != DAO_NOTREADY)
+            {
+                break;
+            }
+            if ((i & 63) == 0)   // the clock every 64 polls (~1-2 us)
+            {
+                int64_t t = part_now_ns();
+                if (t >= deadline_ns)
+                {
+                    return DAO_TIMEOUT;
+                }
+                if (t >= spin_end)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    // sleep phase
+    while (r == DAO_NOTREADY)
+    {
         int64_t left_ns = INT64_MAX;
         if (timeout)
         {
-            left_ns = (int64_t)(timeout->tv_sec - now.tv_sec) * 1000000000LL
-                + (timeout->tv_nsec - now.tv_nsec);
+            left_ns = deadline_ns - part_now_ns();
             if (left_ns <= 0)
             {
                 return DAO_TIMEOUT;
@@ -1268,34 +1317,27 @@ int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId
         uint32_t writing = (((volatile IMAGE_METADATA *)image->md)[0].fifo_last_written + 1) % n;
         uint64_t *entry = &image->md[writing].lastNbArray[packetId];
         uint64_t v = PART_LOAD(entry);
-        if ((v & ~DAO_PART_WAITER) == frameNumber)
+        if ((v & ~DAO_PART_WAITER) != frameNumber
+            && ((v & DAO_PART_WAITER) || PART_CAS(entry, v, v | DAO_PART_WAITER)))
         {
-            continue;
-        }
-        if (!(v & DAO_PART_WAITER))
-        {
-            if (!PART_CAS(entry, v, v | DAO_PART_WAITER))
-            {
-                continue;   // the writer changed it: look again
-            }
             v |= DAO_PART_WAITER;
+            // with a FIFO the packet may land in the next slot, which this
+            // futex does not watch: sleep at most 100 us at a time
+            if (n > 1 && left_ns > 100000)
+            {
+                left_ns = 100000;
+            }
+            struct timespec rel;
+            struct timespec *relp = NULL;
+            if (left_ns != INT64_MAX)
+            {
+                rel.tv_sec = left_ns / 1000000000LL;
+                rel.tv_nsec = left_ns % 1000000000LL;
+                relp = &rel;
+            }
+            // returns at once if the entry (low half) changed since v was read
+            syscall(SYS_futex, part_futex_word(entry), FUTEX_WAIT, (uint32_t)v, relp, NULL, 0);
         }
-        // with a FIFO the packet may land in the next slot, which this futex
-        // does not watch: sleep at most 100 us at a time
-        if (n > 1 && left_ns > 100000)
-        {
-            left_ns = 100000;
-        }
-        struct timespec rel;
-        struct timespec *relp = NULL;
-        if (left_ns != INT64_MAX)
-        {
-            rel.tv_sec = left_ns / 1000000000LL;
-            rel.tv_nsec = left_ns % 1000000000LL;
-            relp = &rel;
-        }
-        // returns at once if the entry (low half) changed since v was read
-        syscall(SYS_futex, part_futex_word(entry), FUTEX_WAIT, (uint32_t)v, relp, NULL, 0);
 #elif defined(_WIN32)
         (void)left_ns;
         Sleep(0);
@@ -1304,7 +1346,14 @@ int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId
         struct timespec nap = { 0, 20000 };
         nanosleep(&nap, NULL);
 #endif
+        r = part_find(image, frameNumber, packetId, &slot);
     }
+
+    if (r == DAO_SUCCESS && segment_ptr)
+    {
+        *segment_ptr = part_slot_ptr(image, slot);
+    }
+    return r;
 }
 
 /*

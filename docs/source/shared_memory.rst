@@ -357,7 +357,7 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
                                  uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
    int_fast8_t daoShmSetDataPartFinalize(IMAGE *image);
    int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
-                              const struct timespec *timeout, void **segment_ptr);
+                              const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
    int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
 
    // Wait for updates
@@ -404,7 +404,7 @@ A reader waits for each packet of the frame it processes:
    struct timespec deadline;           // absolute, CLOCK_REALTIME, as daoShmWaitSemTimeout; NULL: forever
    for (uint16_t p = 1; p <= nPackets; p++)
    {
-       int r = daoShmWaitPart(image, frame, p, &deadline, &frameStart);
+       int r = daoShmWaitPart(image, frame, p, &deadline, spinNs, &frameStart);
        if (r == DAO_OVERWRITE)         // the writer is already past this packet: a frame late
        {
            break;
@@ -416,6 +416,43 @@ A reader waits for each packet of the frame it processes:
        // frameStart: the frame (FIFO slot) holding the packet, at its own position in it
    }
 
+``spinNs`` chooses how the reader waits:
+
+* ``0``: it sleeps at once. On Linux the thread sleeps on a futex until the writer announces the packet: a few us to wake
+  up (the scheduler), no CPU while waiting.
+* ``-1``: it spins until the packet is there (or the deadline): the lowest latency (hundreds of ns), one core at 100 %.
+* ``N`` > 0: it spins up to N ns, then sleeps as with 0. With N a bit longer than the time between two packets, the reader
+  gets the spin latency during a frame readout and uses no CPU between frames.
+
+The writer is the same in the three cases.
+
+Measured on Linux without RT priority (another process writes 30 packets 30 us apart, then pauses 1 ms between frames;
+latency from the packet write to the reader's return):
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``spinNs``
+     - median
+     - p99
+     - reader CPU
+   * - ``0`` (futex)
+     - 2.3 us
+     - 78 us
+     - 2 %
+   * - ``-1`` (spin)
+     - 0.14 us
+     - 0.85 us
+     - 100 %
+   * - ``50000`` (spin, then futex)
+     - 0.13 us
+     - 57 us
+     - 43 %
+
+With spin-then-sleep, the first packet of a frame comes after the pause between frames, when the reader already sleeps:
+it costs a futex wake-up (1 packet in 30 here, hence the p99). A writer call costs about 20 ns when no reader sleeps. The
+sleeping tails come from the scheduler: RT priority and an isolated core shorten them.
+
 ``daoShmCheckPart`` gives the same answer without waiting (``DAO_NOTREADY`` if the packet is not written yet). Calling it
 again after copying a packet tells whether the writer overwrote it during the copy.
 
@@ -424,7 +461,7 @@ Python (``set_data_part``, ``set_data_part_finalize``, ``wait_part``, ``check_pa
 
 .. code-block:: python
 
-   res, frame_view = shm.wait_part(frame, packet, timeout=1.0)
+   res, frame_view = shm.wait_part(frame, packet, timeout=1.0, spin_ns=50000)
    if res == shm.DAO_SUCCESS:
        lines = frame_view[row0:row0 + 8].copy()
 
@@ -433,9 +470,9 @@ Notes:
 * A packet is announced by its first ``daoShmSetDataPart`` call of the frame. A writer that writes a packet in several
   calls (line by line) announces it at its first line: write a packet in one call, or have readers wait for the next
   packet before using the last lines of the current one.
-* On Linux the reader sleeps (futex) until the writer announces the packet, and the writer only makes a system call when
-  a reader is waiting. On macOS and Windows the reader polls (every 20 us on macOS).
-* While a reader waits, the top bit (``DAO_PART_WAITER``) of ``md.lastNbArray[packet]`` is set: code reading that array
+* The writer only makes a system call when a reader sleeps on the packet, never for spinning readers. On macOS and
+  Windows a sleeping reader polls (every 20 us on macOS).
+* While a reader sleeps, the top bit (``DAO_PART_WAITER``) of ``md.lastNbArray[packet]`` is set: code reading that array
   directly masks it (``md.lastNbArray[k] & ~DAO_PART_WAITER``).
 * A SHM never written by parts holds frame number 0 for every packet: a writer starting at frame 0 makes the first
   frame look ready before it is written. Start at 1.

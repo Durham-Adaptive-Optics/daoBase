@@ -557,13 +557,14 @@ class shm:
         self.daoShmSetDataPartFinalize.restype = ctypes.c_int8
 
         # int8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
-        #                       const struct timespec *timeout, void **segment_ptr);
+        #                       const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
         self.daoShmWaitPart = daoLib.daoShmWaitPart
         self.daoShmWaitPart.argtypes = [
             ctypes.POINTER(IMAGE),
             ctypes.c_uint64,
             ctypes.c_uint16,
             ctypes.POINTER(timespec),
+            ctypes.c_int64,
             ctypes.POINTER(ctypes.c_void_p)
         ]
         self.daoShmWaitPart.restype = ctypes.c_int8
@@ -963,17 +964,19 @@ class shm:
             raise ValueError("check_part: packet_id %d out of range or GPU SHM" % packet_id)
         return (result, self._part_frame(seg_ptr) if result == self.DAO_SUCCESS else None)
 
-    def wait_part(self, frame, packet_id, timeout=None):
+    def wait_part(self, frame, packet_id, timeout=None, spin_ns=0):
         ''' --------------------------------------------------------------
         Wait until packet packet_id of frame frame is in the SHM, to process
-        a frame while it is still being written (camera readout). Sleeps
-        (no spinning) on Linux.
+        a frame while it is still being written (camera readout).
 
         Parameters:
         ----------
         - frame: frame number given to set_data_part / daoShmSetDataPart
         - packet_id: packet number
         - timeout: seconds, None to wait forever (Ctrl+C still works)
+        - spin_ns: 0 sleeps at once (futex on Linux, a few us to wake up, no
+                   CPU), -1 spins only (lowest latency, one core at 100 %),
+                   N spins N ns then sleeps
         Returns (result, view) as check_part, result DAO_TIMEOUT on timeout.
         -------------------------------------------------------------- '''
         end = None if timeout is None else time.time() + timeout
@@ -983,7 +986,7 @@ class shm:
             step = 0.1 if end is None else min(0.1, max(0.0, end - time.time()))
             ts = make_timespec_from_now(step)
             result = self.daoShmWaitPart(ctypes.byref(self.image), frame, packet_id,
-                                         ctypes.byref(ts), ctypes.byref(seg_ptr))
+                                         ctypes.byref(ts), spin_ns, ctypes.byref(seg_ptr))
             if result != self.DAO_TIMEOUT or (end is not None and time.time() >= end):
                 break
         if result == self.DAO_ERROR:

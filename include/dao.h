@@ -601,8 +601,9 @@ extern "C" {
     DLL_EXPORT int_fast8_t daoShmSetDataPartFinalize(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmSetDataPartFinalizeAt(IMAGE* image, int64_t ns);
     // partial read: wait for / check one packet of a frame being written
+    // spin_ns: 0 sleep at once (futex on Linux), -1 spin only, N spin N ns then sleep
     DLL_EXPORT int_fast8_t daoShmWaitPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
-        const struct timespec* timeout, void** segment_ptr);
+        const struct timespec* timeout, int64_t spin_ns, void** segment_ptr);
     DLL_EXPORT int_fast8_t daoShmCheckPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
         void** segment_ptr);
     DLL_EXPORT int_fast8_t daoShmCombine(IMAGE** imageCube, IMAGE* image, int nbChannel, int nbVal);

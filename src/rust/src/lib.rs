@@ -460,9 +460,11 @@ impl Shm {
 
     /// Wait until packet `packet_id` of frame `frame` is in the SHM, to
     /// process a frame while it is still being written (camera readout).
-    /// Sleeps (no spinning) on Linux; `None` waits forever.
+    /// `timeout`: `None` waits forever. `spin_ns`: 0 sleeps at once (futex on
+    /// Linux, a few us to wake up, no CPU), -1 spins only (lowest latency, one
+    /// core at 100 %), N spins N ns then sleeps.
     pub fn wait_part<T: DaoType>(&mut self, frame: u64, packet_id: u16,
-                                 timeout: Option<Duration>) -> Result<Part<'_, T>, i8> {
+                                 timeout: Option<Duration>, spin_ns: i64) -> Result<Part<'_, T>, i8> {
         self.check_type::<T>()?;
         let ts = timeout.map(|t| {
             let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + t;
@@ -470,7 +472,7 @@ impl Shm {
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const sys::timespec);
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        let r = unsafe { sys::daoShmWaitPart(&mut *self.image, frame, packet_id, tsp, &mut ptr) } as i32;
+        let r = unsafe { sys::daoShmWaitPart(&mut *self.image, frame, packet_id, tsp, spin_ns, &mut ptr) } as i32;
         self.part(r, ptr)
     }
 

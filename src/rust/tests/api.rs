@@ -173,12 +173,12 @@ fn partial_writes_and_reads() {
     }
     // past PART_MAX: written, not waitable
     assert!(w.set_data_part(&vec![5u16; cols as usize], 0, PART_MAX, npkt, 1).is_ok());
-    assert!(r.wait_part::<u16>(1, PART_MAX, None).is_err());
+    assert!(r.wait_part::<u16>(1, PART_MAX, None, 0).is_err());
     assert!(w.set_data_part(&vec![0u16; cols as usize], rows * cols - 1, 2, npkt, 1).is_err());
     w.set_data_part_finalize().unwrap();
     w.set_data_part(&vec![6u16; cols as usize], 0, 1, npkt, 2).unwrap();
-    assert_eq!(r.wait_part::<u16>(1, 1, None).unwrap(), Part::Overwritten);
-    assert_eq!(r.wait_part::<u16>(3, 2, Some(Duration::from_millis(20))).unwrap(), Part::Timeout);
+    assert_eq!(r.wait_part::<u16>(1, 1, None, 0).unwrap(), Part::Overwritten);
+    assert_eq!(r.wait_part::<u16>(3, 2, Some(Duration::from_millis(20)), 0).unwrap(), Part::Timeout);
 
     // a writer thread, line by line; the reader waits for each packet
     let writer = std::thread::spawn(move || {
@@ -196,10 +196,13 @@ fn partial_writes_and_reads() {
             w.set_data_part_finalize().unwrap();
         }
     });
+    assert_eq!(r.wait_part::<u16>(3, 2, Some(Duration::from_millis(20)), -1).unwrap(), Part::Timeout);
     for f in 10..20u64 {
+        // sleep only, spin only, spin then sleep
+        let spin = [0i64, -1, 50_000][(f % 3) as usize];
         for k in 1..=npkt {
             let row = (k as u32 - 1) * lines;
-            match r.wait_part::<u16>(f, k, Some(Duration::from_secs(5))).unwrap() {
+            match r.wait_part::<u16>(f, k, Some(Duration::from_secs(5)), spin).unwrap() {
                 Part::Ready(frame) => assert_eq!(frame[(row * cols) as usize], (f * 100) as u16 + row as u16),
                 other => panic!("frame {} packet {}: {:?}", f, k, other),
             }
