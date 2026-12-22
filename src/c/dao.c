@@ -60,6 +60,8 @@ static int clock_gettime(int clk_id, struct timespec *t)
 
 #if defined(__linux__)
 #include <omp.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #endif
 
 #ifndef _WIN32
@@ -1059,6 +1061,252 @@ int_fast8_t daoShmSetDataQuiet(IMAGE *image, void *im, uint32_t nbVal)
     return DAO_SUCCESS;
 }
 
+/* ----------------------------------------------------------------------
+ * Partial writes / reads
+ *
+ * A writer splits a frame into packets (daoShmSetDataPart): after copying a
+ * packet it stores the frame number in md[slot].lastNbArray[packetId], slot
+ * being the FIFO slot being written. A reader waits until that entry holds
+ * the frame it wants (daoShmWaitPart). The entry changes once per frame, so
+ * on Linux the reader sleeps on it with a futex; it first sets
+ * DAO_PART_WAITER in the entry, and the writer only wakes when the flag is
+ * set, so a writer without readers makes no syscall.
+ * ---------------------------------------------------------------------- */
+
+static size_t shm_atype_size(uint8_t atype);
+
+#if defined(_MSC_VER)
+#define PART_LOAD(p)        ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(p), 0, 0))
+#define PART_XCHG(p, v)     ((uint64_t)InterlockedExchange64((volatile LONG64 *)(p), (LONG64)(v)))
+#define PART_CAS(p, o, n)   ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(p), (LONG64)(n), (LONG64)(o)) == (o))
+#else
+#define PART_LOAD(p)        __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define PART_XCHG(p, v)     __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
+#define PART_CAS(p, o, n)   __atomic_compare_exchange_n((p), &(uint64_t){ (o) }, (n), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+#endif
+
+#if defined(__linux__)
+/**
+ * @brief 32-bit word of a lastNbArray entry the futex sleeps on: the low half
+ * of the frame number, which changes with every new frame
+ */
+static uint32_t *part_futex_word(uint64_t *entry)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return (uint32_t *)entry + 1;
+#else
+    return (uint32_t *)entry;
+#endif
+}
+
+/**
+ * @brief Wake every reader sleeping on a lastNbArray entry (SHMs are shared
+ * mappings: no FUTEX_PRIVATE_FLAG)
+ */
+static void part_wake(uint64_t *entry)
+{
+    syscall(SYS_futex, part_futex_word(entry), FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
+}
+#endif
+
+/**
+ * @brief Announce a packet: store its frame number in its lastNbArray entry,
+ * waking the readers waiting on it
+ */
+static void part_publish(uint64_t *entry, uint64_t frameNumber)
+{
+    frameNumber &= ~DAO_PART_WAITER;
+    // several writes per packet (e.g. line by line): only the first one of a
+    // frame changes the entry, the others cost a load
+    if (PART_LOAD(entry) == frameNumber)
+    {
+        return;
+    }
+    uint64_t old = PART_XCHG(entry, frameNumber);
+#if defined(__linux__)
+    if (old & DAO_PART_WAITER)
+    {
+        part_wake(entry);
+    }
+#else
+    (void)old;
+#endif
+}
+
+/**
+ * @brief Where packet packetId of frame frameNumber is
+ *
+ * Looks at every FIFO slot, most recent first.
+ * @return DAO_SUCCESS (slot set), DAO_OVERWRITE if the slot being written
+ * already holds a later frame for this packet (the packet is gone), else
+ * DAO_NOTREADY
+ */
+static int_fast8_t part_find(IMAGE *image, uint64_t frameNumber, uint16_t packetId, uint32_t *slot)
+{
+    volatile IMAGE_METADATA *md = (volatile IMAGE_METADATA *)image->md;
+    uint32_t n = md[0].fifo_size ? md[0].fifo_size : 1;
+    uint32_t writing = (md[0].fifo_last_written + 1) % n;
+    int64_t ahead = 0;
+    uint32_t k;
+
+    frameNumber &= ~DAO_PART_WAITER;
+    for (k = 0; k < n; k++)
+    {
+        uint32_t s = (writing + n - k) % n;
+        uint64_t v = PART_LOAD(&image->md[s].lastNbArray[packetId]) & ~DAO_PART_WAITER;
+        if (v == frameNumber)
+        {
+            *slot = s;
+            return DAO_SUCCESS;
+        }
+        if (k == 0)
+        {
+            // frame numbers are 63-bit: the shift keeps the sign of the difference
+            ahead = (int64_t)((v - frameNumber) << 1);
+        }
+    }
+    return ahead > 0 ? DAO_OVERWRITE : DAO_NOTREADY;
+}
+
+/**
+ * @brief Pointer to the data of a FIFO slot (frame start, not packet start)
+ */
+static void *part_slot_ptr(IMAGE *image, uint32_t slot)
+{
+    return (char *)image->array.UI8
+        + (size_t)slot * image->md[0].nelement * shm_atype_size(image->md[0].atype);
+}
+
+/**
+ * @brief Is packet packetId of frame frameNumber in the SHM? Does not wait.
+ *
+ * Call it again after copying the packet: if it no longer returns
+ * DAO_SUCCESS, the writer overwrote it during the copy.
+ *
+ * @param image          opened SHM
+ * @param frameNumber    frame number given to daoShmSetDataPart
+ * @param packetId       packet given to daoShmSetDataPart (< DAO_PART_MAX)
+ * @param segment_ptr    if not NULL, set to the start of the frame (FIFO
+ *                       slot) holding the packet: the packet is at its
+ *                       position in that frame
+ * @return DAO_SUCCESS, DAO_NOTREADY (not written yet), DAO_OVERWRITE (a later
+ *         frame replaced it) or DAO_ERROR
+ */
+int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr)
+{
+    uint32_t slot;
+    int_fast8_t r;
+
+    if (!image || !image->md || packetId >= DAO_PART_MAX || daoShmIsGpu(image))
+    {
+        return DAO_ERROR;
+    }
+    r = part_find(image, frameNumber, packetId, &slot);
+    if (r == DAO_SUCCESS && segment_ptr)
+    {
+        *segment_ptr = part_slot_ptr(image, slot);
+    }
+    return r;
+}
+
+/**
+ * @brief Wait until packet packetId of frame frameNumber is in the SHM, to
+ * process a frame while the camera is still reading it out
+ *
+ * On Linux the thread sleeps (futex) until the writer announces the packet;
+ * elsewhere it polls every 20 us.
+ *
+ * @param image          opened SHM
+ * @param frameNumber    frame number given to daoShmSetDataPart
+ * @param packetId       packet given to daoShmSetDataPart (< DAO_PART_MAX)
+ * @param timeout        absolute CLOCK_REALTIME deadline, NULL to wait forever
+ * @param segment_ptr    as in daoShmCheckPart
+ * @return DAO_SUCCESS, DAO_TIMEOUT, DAO_OVERWRITE (the writer is already past
+ *         this packet: the reader is a frame late) or DAO_ERROR
+ */
+int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                           const struct timespec *timeout, void **segment_ptr)
+{
+    if (!image || !image->md || packetId >= DAO_PART_MAX || daoShmIsGpu(image))
+    {
+        return DAO_ERROR;
+    }
+    frameNumber &= ~DAO_PART_WAITER;
+
+    for (;;)
+    {
+        uint32_t slot;
+        int_fast8_t r = part_find(image, frameNumber, packetId, &slot);
+        if (r == DAO_SUCCESS)
+        {
+            if (segment_ptr)
+            {
+                *segment_ptr = part_slot_ptr(image, slot);
+            }
+            return DAO_SUCCESS;
+        }
+        if (r != DAO_NOTREADY)
+        {
+            return r;
+        }
+
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        int64_t left_ns = INT64_MAX;
+        if (timeout)
+        {
+            left_ns = (int64_t)(timeout->tv_sec - now.tv_sec) * 1000000000LL
+                + (timeout->tv_nsec - now.tv_nsec);
+            if (left_ns <= 0)
+            {
+                return DAO_TIMEOUT;
+            }
+        }
+
+#if defined(__linux__)
+        uint32_t n = image->md[0].fifo_size ? image->md[0].fifo_size : 1;
+        uint32_t writing = (((volatile IMAGE_METADATA *)image->md)[0].fifo_last_written + 1) % n;
+        uint64_t *entry = &image->md[writing].lastNbArray[packetId];
+        uint64_t v = PART_LOAD(entry);
+        if ((v & ~DAO_PART_WAITER) == frameNumber)
+        {
+            continue;
+        }
+        if (!(v & DAO_PART_WAITER))
+        {
+            if (!PART_CAS(entry, v, v | DAO_PART_WAITER))
+            {
+                continue;   // the writer changed it: look again
+            }
+            v |= DAO_PART_WAITER;
+        }
+        // with a FIFO the packet may land in the next slot, which this futex
+        // does not watch: sleep at most 100 us at a time
+        if (n > 1 && left_ns > 100000)
+        {
+            left_ns = 100000;
+        }
+        struct timespec rel;
+        struct timespec *relp = NULL;
+        if (left_ns != INT64_MAX)
+        {
+            rel.tv_sec = left_ns / 1000000000LL;
+            rel.tv_nsec = left_ns % 1000000000LL;
+            relp = &rel;
+        }
+        // returns at once if the entry (low half) changed since v was read
+        syscall(SYS_futex, part_futex_word(entry), FUTEX_WAIT, (uint32_t)v, relp, NULL, 0);
+#elif defined(_WIN32)
+        (void)left_ns;
+        Sleep(0);
+#else
+        (void)left_ns;
+        struct timespec nap = { 0, 20000 };
+        nanosleep(&nap, NULL);
+#endif
+    }
+}
+
 /*
  * The image is send to the shared memory.
  * No release of semaphore since it is a part write
@@ -1071,6 +1319,13 @@ int_fast8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t p
     if (daoShmIsGpu(image))
     {
         daoError("%s: partial writes are not supported on GPU SHMs\n", image->name);
+        return DAO_ERROR;
+    }
+
+    if ((uint64_t)position + nbVal > image->md[0].nelement)
+    {
+        daoError("%s: part [%u, %u[ past the %lu elements of a frame\n", image->name,
+            position, position + nbVal, (unsigned long)image->md[0].nelement);
         return DAO_ERROR;
     }
 
@@ -1114,8 +1369,24 @@ int_fast8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t p
     image->md[writing_idx].lastNb = nbVal;
     image->md[writing_idx].packetNb = packetId;
     image->md[writing_idx].packetTotal = packetTotal;
-    image->md[writing_idx].lastNbArray[packetId] = frameNumber;
     image->md[writing_idx].write = 0;
+    // last: the packet is announced once its data is in the SHM. Packets past
+    // lastNbArray (frames of more than DAO_PART_MAX packets, e.g. GigE) are
+    // written but cannot be waited for
+    if (packetId < DAO_PART_MAX)
+    {
+        part_publish(&image->md[writing_idx].lastNbArray[packetId], frameNumber);
+    }
+    else
+    {
+        static int warned = 0;
+        if (!warned)
+        {
+            warned = 1;
+            daoWarning("%s: packets from %d on cannot be waited for (daoShmWaitPart): only %d entries\n",
+                image->name, DAO_PART_MAX, DAO_PART_MAX);
+        }
+    }
 
     return DAO_SUCCESS;
 }

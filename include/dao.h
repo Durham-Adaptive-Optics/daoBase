@@ -94,6 +94,15 @@ extern "C" {
 #define DAO_OVERWRITE   -2
 #define DAO_NOTREADY    -3
 
+/** md.lastNbArray entries: packets below it can be waited for (daoShmWaitPart);
+ * daoShmSetDataPart writes the packets past it without announcing them */
+#define DAO_PART_MAX    2024
+/** Set in md.lastNbArray[packet] while a reader sleeps in daoShmWaitPart:
+ * the writer only wakes readers when it is set (one syscall per packet that
+ * has a reader waiting, none otherwise). Mask it when reading the array
+ * directly: md.lastNbArray[k] & ~DAO_PART_WAITER */
+#define DAO_PART_WAITER (1ULL << 63)
+
 #define DAO_WARNING 0
 #define DAO_INFO 1
 #define DAO_DEBUG 2
@@ -354,7 +363,7 @@ extern "C"
         uint32_t packetNb;
         uint32_t packetTotal;
         // total size is 187 bytes = 1496 bit when packed
-        uint64_t lastNbArray[2024];
+        uint64_t lastNbArray[DAO_PART_MAX];   /**< frame number of each packet (daoShmSetDataPart)      */
         // total size is 1211 bytes = 9688 bit when packed
         #ifdef __APPLE__
         atomic_uint semCounter[IMAGE_NB_SEMAPHORE];
@@ -591,6 +600,11 @@ extern "C" {
         uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
     DLL_EXPORT int_fast8_t daoShmSetDataPartFinalize(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmSetDataPartFinalizeAt(IMAGE* image, int64_t ns);
+    // partial read: wait for / check one packet of a frame being written
+    DLL_EXPORT int_fast8_t daoShmWaitPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
+        const struct timespec* timeout, void** segment_ptr);
+    DLL_EXPORT int_fast8_t daoShmCheckPart(IMAGE* image, uint64_t frameNumber, uint16_t packetId,
+        void** segment_ptr);
     DLL_EXPORT int_fast8_t daoShmCombine(IMAGE** imageCube, IMAGE* image, int nbChannel, int nbVal);
 
     // read

@@ -1,5 +1,5 @@
 //! The client's reads, metadata, waits, FIFO and semaphores (as daoShm.py).
-use dao::{info, ComplexF32, DataType, Shm, ERR_TYPE};
+use dao::{info, ComplexF32, DataType, Part, Shm, ERR_TYPE, PART_MAX};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn wipe(path: &str) {
@@ -152,5 +152,61 @@ fn info_without_opening() {
     assert!(info("/tmp/rsApiNotShm.im.shm").is_err());
     let _ = std::fs::remove_file("/tmp/rsApiNotShm.im.shm");
     drop(w);
+    wipe(p);
+}
+
+#[test]
+fn partial_writes_and_reads() {
+    let p = "/tmp/rsApiPart.im.shm";
+    wipe(p);
+    let (rows, cols, lines) = (32u32, 16u32, 4u32);
+    let npkt = (rows / lines) as u16;
+    let mut w = Shm::create::<u16>(p, &[cols, rows]).unwrap();
+    let mut r = Shm::open(p).unwrap();
+
+    assert_eq!(r.check_part::<u16>(1, 1).unwrap(), Part::NotReady);
+    assert_eq!(r.check_part::<f32>(1, 1).err(), Some(ERR_TYPE));
+    w.set_data_part(&vec![5u16; cols as usize], 0, 1, npkt, 1).unwrap();
+    match r.check_part::<u16>(1, 1).unwrap() {
+        Part::Ready(f) => assert_eq!((f.len(), f[0]), ((rows * cols) as usize, 5)),
+        other => panic!("{:?}", other),
+    }
+    // past PART_MAX: written, not waitable
+    assert!(w.set_data_part(&vec![5u16; cols as usize], 0, PART_MAX, npkt, 1).is_ok());
+    assert!(r.wait_part::<u16>(1, PART_MAX, None).is_err());
+    assert!(w.set_data_part(&vec![0u16; cols as usize], rows * cols - 1, 2, npkt, 1).is_err());
+    w.set_data_part_finalize().unwrap();
+    w.set_data_part(&vec![6u16; cols as usize], 0, 1, npkt, 2).unwrap();
+    assert_eq!(r.wait_part::<u16>(1, 1, None).unwrap(), Part::Overwritten);
+    assert_eq!(r.wait_part::<u16>(3, 2, Some(Duration::from_millis(20))).unwrap(), Part::Timeout);
+
+    // a writer thread, line by line; the reader waits for each packet
+    let writer = std::thread::spawn(move || {
+        let mut w = Shm::open(p).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        for f in 10..20u64 {
+            for k in 1..=npkt {
+                for l in 0..lines {
+                    let row = (k as u32 - 1) * lines + l;
+                    let line = vec![(f * 100) as u16 + row as u16; cols as usize];
+                    w.set_data_part(&line, row * cols, k, npkt, f).unwrap();
+                }
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            w.set_data_part_finalize().unwrap();
+        }
+    });
+    for f in 10..20u64 {
+        for k in 1..=npkt {
+            let row = (k as u32 - 1) * lines;
+            match r.wait_part::<u16>(f, k, Some(Duration::from_secs(5))).unwrap() {
+                Part::Ready(frame) => assert_eq!(frame[(row * cols) as usize], (f * 100) as u16 + row as u16),
+                other => panic!("frame {} packet {}: {:?}", f, k, other),
+            }
+        }
+    }
+    writer.join().unwrap();
+    drop(w);
+    drop(r);
     wipe(p);
 }

@@ -367,6 +367,68 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    // Clean up
    int_fast8_t daoShmCloseShm(IMAGE *image);
 
-Additionally, the C interface provides partial write functions, which can be useful when working with packetised data over
-a network (e.g. receiving frames from GigE Vision cameras). Information on the complete C interface can be found in the
-Doxygen documentation.
+Information on the complete C interface can be found in the Doxygen documentation.
+
+Partial writes and reads
+------------------------
+
+A frame can be written in packets (camera lines, network packets) and read packet by packet while the rest of the frame is
+still being written, e.g. to process the first lines of a frame during the camera readout.
+
+The writer gives every packet its id and the frame number (the same for all the packets of a frame), then publishes the
+frame. Readers can wait for packets with an id below ``DAO_PART_MAX`` (2024); the packets past it are written but cannot be
+waited for:
+
+.. code-block:: c
+
+   for (uint16_t p = 1; p <= nPackets; p++)
+   {
+       // nbVal values at element offset position of the frame
+       daoShmSetDataPart(image, (char *)buf, nbVal, position, p, nPackets, frame);
+   }
+   daoShmSetDataPartFinalize(image);   // counters, timestamp, semaphores: the frame is complete
+
+A reader waits for each packet of the frame it processes:
+
+.. code-block:: c
+
+   void *frameStart;
+   struct timespec deadline;           // absolute, CLOCK_REALTIME, as daoShmWaitSemTimeout; NULL: forever
+   for (uint16_t p = 1; p <= nPackets; p++)
+   {
+       int r = daoShmWaitPart(image, frame, p, &deadline, &frameStart);
+       if (r == DAO_OVERWRITE)         // the writer is already past this packet: a frame late
+       {
+           break;
+       }
+       if (r != DAO_SUCCESS)           // DAO_TIMEOUT, DAO_ERROR
+       {
+           break;
+       }
+       // frameStart: the frame (FIFO slot) holding the packet, at its own position in it
+   }
+
+``daoShmCheckPart`` gives the same answer without waiting (``DAO_NOTREADY`` if the packet is not written yet). Calling it
+again after copying a packet tells whether the writer overwrote it during the copy.
+
+Python (``set_data_part``, ``set_data_part_finalize``, ``wait_part``, ``check_part``) and Rust (``set_data_part``,
+``set_data_part_finalize``, ``wait_part``, ``check_part``) have the same functions:
+
+.. code-block:: python
+
+   res, frame_view = shm.wait_part(frame, packet, timeout=1.0)
+   if res == shm.DAO_SUCCESS:
+       lines = frame_view[row0:row0 + 8].copy()
+
+Notes:
+
+* A packet is announced by its first ``daoShmSetDataPart`` call of the frame. A writer that writes a packet in several
+  calls (line by line) announces it at its first line: write a packet in one call, or have readers wait for the next
+  packet before using the last lines of the current one.
+* On Linux the reader sleeps (futex) until the writer announces the packet, and the writer only makes a system call when
+  a reader is waiting. On macOS and Windows the reader polls (every 20 us on macOS).
+* While a reader waits, the top bit (``DAO_PART_WAITER``) of ``md.lastNbArray[packet]`` is set: code reading that array
+  directly masks it (``md.lastNbArray[k] & ~DAO_PART_WAITER``).
+* A SHM never written by parts holds frame number 0 for every packet: a writer starting at frame 0 makes the first
+  frame look ready before it is written. Start at 1.
+* GPU SHMs do not support partial writes, and ``daoShmNetd`` replicates whole frames only.

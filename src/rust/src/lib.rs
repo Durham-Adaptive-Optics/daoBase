@@ -93,6 +93,24 @@ pub struct ComplexF64 {
 /// The error a typed read returns when `T` is not the SHM's element type.
 pub const ERR_TYPE: i8 = -10;
 
+/// Packet ids a reader can wait for ([`Shm::wait_part`]): below it.
+pub const PART_MAX: u16 = sys::DAO_PART_MAX as u16;
+
+/// Where a packet of a frame stands ([`Shm::wait_part`], [`Shm::check_part`]).
+#[derive(Debug, PartialEq)]
+pub enum Part<'a, T> {
+    /// In the SHM: the whole frame holding it (the FIFO slot), the packet
+    /// being at its own position. The writer keeps writing the other
+    /// packets meanwhile; check again after copying to know the copy is not torn.
+    Ready(&'a [T]),
+    /// Not written yet (check_part only)
+    NotReady,
+    /// A later frame replaced it: the reader is a frame late
+    Overwritten,
+    /// wait_part only
+    Timeout,
+}
+
 /// Ties a Rust element type to its dao `DataType` code, so
 /// `Shm::create::<f32>(...)` can infer `atype` instead of taking it as a
 /// separate, easy-to-get-wrong argument.
@@ -406,6 +424,64 @@ impl Shm {
             sys::daoShmSetData(&mut *self.image, data.as_ptr() as *mut c_void, self.nelement() as u32)
         };
         if result == 0 { Ok(()) } else { Err(result as i8) }
+    }
+
+    /// Write one packet of a frame (e.g. a few camera lines) at element
+    /// offset `position`, without publishing the frame: readers waiting on
+    /// this packet ([`Shm::wait_part`]) wake up; the counters and semaphores
+    /// move at [`Shm::set_data_part_finalize`]. Readers can wait for packets
+    /// below [`PART_MAX`] only; start frame numbers at 1 (0 is what a SHM
+    /// never written by parts holds).
+    pub fn set_data_part<T: DaoType>(&mut self, data: &[T], position: u32, packet_id: u16,
+                                     packet_total: u16, frame: u64) -> Result<(), i8> {
+        self.follow();
+        self.check_type::<T>()?;
+        let result = unsafe {
+            sys::daoShmSetDataPart(&mut *self.image, data.as_ptr() as *mut _, data.len() as u32,
+                                   position, packet_id, packet_total, frame)
+        };
+        if result == 0 { Ok(()) } else { Err(result as i8) }
+    }
+
+    /// Publish the frame written by [`Shm::set_data_part`] (counters,
+    /// timestamp, semaphores), as [`Shm::set_data`] does for a whole frame.
+    pub fn set_data_part_finalize(&mut self) -> Result<(), i8> {
+        let result = unsafe { sys::daoShmSetDataPartFinalize(&mut *self.image) };
+        if result == 0 { Ok(()) } else { Err(result as i8) }
+    }
+
+    /// Is packet `packet_id` of frame `frame` in the SHM? Does not wait.
+    pub fn check_part<T: DaoType>(&mut self, frame: u64, packet_id: u16) -> Result<Part<'_, T>, i8> {
+        self.check_type::<T>()?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let r = unsafe { sys::daoShmCheckPart(&mut *self.image, frame, packet_id, &mut ptr) } as i32;
+        self.part(r, ptr)
+    }
+
+    /// Wait until packet `packet_id` of frame `frame` is in the SHM, to
+    /// process a frame while it is still being written (camera readout).
+    /// Sleeps (no spinning) on Linux; `None` waits forever.
+    pub fn wait_part<T: DaoType>(&mut self, frame: u64, packet_id: u16,
+                                 timeout: Option<Duration>) -> Result<Part<'_, T>, i8> {
+        self.check_type::<T>()?;
+        let ts = timeout.map(|t| {
+            let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + t;
+            sys::timespec { tv_sec: until.as_secs() as _, tv_nsec: until.subsec_nanos() as _ }
+        });
+        let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const sys::timespec);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let r = unsafe { sys::daoShmWaitPart(&mut *self.image, frame, packet_id, tsp, &mut ptr) } as i32;
+        self.part(r, ptr)
+    }
+
+    fn part<T>(&self, r: i32, ptr: *mut c_void) -> Result<Part<'_, T>, i8> {
+        match r {
+            0 => Ok(Part::Ready(unsafe { std::slice::from_raw_parts(ptr as *const T, self.nelement()) })),
+            sys::DAO_NOTREADY => Ok(Part::NotReady),
+            sys::DAO_OVERWRITE => Ok(Part::Overwritten),
+            sys::DAO_TIMEOUT => Ok(Part::Timeout),
+            r => Err(r as i8),
+        }
     }
 
     /// A view of the most recently written frame. `T` must be the SHM's

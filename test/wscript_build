@@ -110,6 +110,17 @@ bld.program(
 
 bld.program(
 	features='test',
+	target = 'test_shm_part',
+	source = [ 'test_shm_part.cpp' ],
+	includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
+	lib = [ 'gtest', 'gtest_main'],
+	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
+	cxxflags = [''] + add_cxx_flags,
+	use=['dao']
+	)
+
+bld.program(
+	features='test',
 	target = 'test_shm',
 	source = [ 'test_shm.cpp' ],
     includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
