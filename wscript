@@ -45,6 +45,9 @@ def options(opt):
 	opt.add_option('--without-javascript', dest='without_javascript', default=False, action='store_true',
              help='do not build the Node.js binding even if node-gyp is found')
 
+	opt.add_option('--without-rust', dest='without_rust', default=False, action='store_true',
+             help='do not build the Rust binding (src/rust) even if cargo and libclang are found')
+
 	opt.add_option('--without-matlab', dest='without_matlab', default=False, action='store_true',
              help='do not build the MATLAB/Octave binding (daomex) even if matlab or mkoctfile is found')
 
@@ -150,6 +153,24 @@ int main(void) { return 0; }
 	conf.msg('Octave binding (mkoctfile --mex)', 'yes' if conf.env.MKOCTFILE else 'no',
 			color='GREEN' if conf.env.MKOCTFILE else 'YELLOW')
 
+	# Rust binding (src/rust, crate dao): built by cargo, optional. bindgen reads
+	# dao.h through libclang, so both are needed.
+	conf.env.CARGO = []
+	why = ''
+	if not conf.options.without_rust:
+		cargo = conf.find_program('cargo', var='CARGO', mandatory=False,
+				path_list=os.environ.get('PATH', '').split(os.pathsep) + [os.path.expanduser('~/.cargo/bin')])
+		if not cargo:
+			conf.env.CARGO = []
+			why = 'no cargo'
+		elif not find_libclang():
+			conf.env.CARGO = []
+			why = 'no libclang: apt install libclang-dev, dnf install clang-devel, brew install llvm'
+	else:
+		why = '--without-rust'
+	conf.msg('Rust binding (cargo)', 'yes' if conf.env.CARGO else 'no (%s)' % why,
+			color='GREEN' if conf.env.CARGO else 'YELLOW')
+
 	# add some custom locations
 	conf.env.PYTHONDIR		= f'{conf.env.PREFIX}/python'
 	conf.env.DATADIR		= f'{conf.env.PREFIX}/data'
@@ -157,6 +178,57 @@ int main(void) { return 0; }
 	conf.env.JULIADIR		= f'{conf.env.PREFIX}/julia'
 	conf.env.NODEDIR		= f'{conf.env.PREFIX}/lib/node_modules/dao'
 	conf.env.MATLABDIR		= f'{conf.env.PREFIX}/matlab'
+	conf.env.RUSTDIR		= f'{conf.env.PREFIX}/rust/dao'
+
+def find_libclang():
+	"""Whether bindgen will find libclang: $LIBCLANG_PATH, the linker cache, or the
+	usual LLVM folders."""
+	dirs = [os.environ.get('LIBCLANG_PATH', '')]
+	dirs += glob.glob('/usr/lib/llvm-*/lib') + glob.glob('/usr/lib64/llvm*/lib')
+	dirs += ['/usr/lib', '/usr/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu',
+			'/opt/homebrew/opt/llvm/lib', '/usr/local/opt/llvm/lib',
+			'/Library/Developer/CommandLineTools/usr/lib',
+			'/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib',
+			r'C:\Program Files\LLVM\bin']
+	for d in dirs:
+		if d and (glob.glob(os.path.join(d, 'libclang*.so*')) or glob.glob(os.path.join(d, 'libclang*.dylib'))
+				or glob.glob(os.path.join(d, 'libclang.dll'))):
+			return True
+	try:
+		out = subprocess.run(['ldconfig', '-p'], capture_output=True, text=True).stdout
+		return 'libclang' in out
+	except OSError:
+		return False
+
+def build_rust(task):
+	"""cargo build of src/rust against the libdao of this build (target folder in
+	build/rust); with --test, its tests too. A failed build (offline: the crates
+	are fetched the first time) only warns; a failed test fails."""
+	bld = task.generator.bld
+	src = bld.path.find_dir('src/rust').abspath()
+	libdir = bld.bldnode.find_dir('src').abspath()
+	env = dict(os.environ)
+	env['CARGO_TARGET_DIR'] = os.path.join(bld.bldnode.abspath(), 'rust', 'target')
+	env['DAO_LIB_DIR'] = libdir
+	run = subprocess.run(bld.env.CARGO + ['build', '--release', '--locked'], cwd=src, env=env,
+			stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+	if run.returncode:
+		Logs.warn('Rust binding not built (cargo failed; offline? --without-rust to skip it):\n'
+				+ '\n'.join(run.stdout.splitlines()[-15:]))
+		task.outputs[0].write('failed\n')
+		return 0
+	if bld.options.test_flag:
+		# the tests run with the libdao just built, not an installed one
+		for var in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+			env[var] = libdir + os.pathsep + env.get(var, '')
+		run = subprocess.run(bld.env.CARGO + ['test', '--release', '--locked'], cwd=src, env=env,
+				stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+		if run.returncode:
+			Logs.error(run.stdout)
+			return run.returncode
+		Logs.info('Rust binding tests: ' + ', '.join(l for l in run.stdout.splitlines()
+				if l.startswith('test result') and 'passed' in l and not l.startswith('test result: ok. 0 passed')))
+	task.outputs[0].write('built\n')
 
 def build_javascript(task):
 	"""node-gyp rebuild in src/javascript, linking the libdao of this build, then
@@ -265,6 +337,17 @@ def build(bld):
 			bld(rule=build_mex, source=[ml.find_node('daomex.c'), bld.path.find_node('include/dao.h')],
 				target=target)
 		bld.install_files(bld.env.MATLABDIR, targets + ml.ant_glob('*.m README.md'))
+	# Rust binding: built (and tested with --test) here; the crate is installed in
+	# $PREFIX/rust/dao, for Cargo.toml: dao = { path = "<DAOROOT>/rust/dao" }
+	if bld.env.CARGO:
+		bld.add_group()                         # after libdao is built
+		rs = bld.path.find_dir('src/rust')
+		bld(rule=build_rust, always=bool(bld.options.test_flag),
+			source=rs.ant_glob('Cargo.toml Cargo.lock build.rs wrapper.h src/*.rs tests/*.rs')
+					+ [bld.path.find_node('include/dao.h')],
+			target='rust/dao.stamp')
+		bld.install_files(bld.env.RUSTDIR, rs.ant_glob('Cargo.toml Cargo.lock build.rs wrapper.h README.md'))
+		bld.install_files(bld.env.RUSTDIR + '/src', rs.ant_glob('src/*.rs'))
 	# apps
 	files = glob.glob('apps/*.py')
 	for file in files:

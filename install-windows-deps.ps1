@@ -555,7 +555,11 @@ Cflags: -I$($InstallDir.Replace('\','/'))\/zeromq/include
     $zeromqPc | Out-File -FilePath "$pkgConfigDir\libzmq.pc" -Encoding ASCII
     
     # Create Protocol Buffers .pc file with absolute paths (no variables)
+    # prefix: waf takes the protoc of this libprotobuf (prefix\bin), not the
+    # first one in PATH (conda may bring another version)
     $protobufPc = @"
+prefix=$($InstallDir.Replace('\','/'))/protobuf
+
 Name: Protocol Buffers
 Description: Google's data interchange format
 Version: 3.20.0
@@ -600,6 +604,7 @@ if (Test-Path $pipExe) {
     Write-Host "Installing required Python packages..." -ForegroundColor Yellow
     
     $pythonPackages = @(
+        "numpy",
         "zmq",
         "protobuf==3.20.0",
         "astropy",
@@ -619,6 +624,21 @@ if (Test-Path $pipExe) {
 } else {
     Write-Error "Miniconda pip not found at $pipExe"
     exit 1
+}
+
+# yaml-cpp (C++ library, needed by libdaoComponent), from conda-forge: it comes
+# with its pkg-config file (Library\lib\pkgconfig) and its DLL (Library\bin)
+Write-Host "`n=== Installing yaml-cpp ===" -ForegroundColor Cyan
+$condaLibraryPath = "$minicondaPath\Library"
+if (-not (Test-Path "$condaLibraryPath\lib\pkgconfig\yaml-cpp.pc")) {
+    & $condaExe install -y --override-channels -c conda-forge yaml-cpp
+    if (-not (Test-Path "$condaLibraryPath\lib\pkgconfig\yaml-cpp.pc")) {
+        Write-Error "yaml-cpp not installed ($condaLibraryPath\lib\pkgconfig\yaml-cpp.pc missing)"
+        exit 1
+    }
+    Write-Host "yaml-cpp installed successfully" -ForegroundColor Green
+} else {
+    Write-Host "yaml-cpp already installed" -ForegroundColor Green
 }
 
 # 6. Download Waf
@@ -651,7 +671,8 @@ try {
         "$protobufInstallPath\bin",
         "$pkgConfigPath\bin",
         "$minicondaPath",
-        "$minicondaPath\Scripts"
+        "$minicondaPath\Scripts",
+        "$condaLibraryPath\bin"
     )
     
     # Add paths to PATH if not already present
@@ -689,7 +710,8 @@ try {
     $currentPkgConfigPath = [Environment]::GetEnvironmentVariable("PKG_CONFIG_PATH", "User")
     $pkgConfigPathsToAdd = @(
         "$DaoRoot\lib\pkgconfig",
-        "$pkgConfigLibPath"
+        "$pkgConfigLibPath",
+        "$condaLibraryPath\lib\pkgconfig"
     )
     
     $updatedPkgConfigPath = $currentPkgConfigPath
@@ -710,6 +732,19 @@ try {
     }
     
     Write-Host "Environment variables set persistently for current user" -ForegroundColor Green
+
+    # Another Python before Miniconda's in PATH (python.org installs in the
+    # user PATH, the Store alias in WindowsApps): python would not be conda's
+    $allPaths = @([Environment]::GetEnvironmentVariable("PATH", "Machine") -split ';') + @($updatedPath -split ';')
+    $condaIndex = [Array]::IndexOf($allPaths, $minicondaPath)
+    if ($condaIndex -gt 0) {
+        $otherPythons = $allPaths[0..($condaIndex - 1)] | Where-Object { $_ -and (Test-Path (Join-Path $_ "python.exe")) }
+        if ($otherPythons) {
+            Write-Warning "Another Python comes before Miniconda in PATH: $($otherPythons -join ', ')"
+            Write-Host "  'python' will not be Miniconda's (no DAO packages). Move $minicondaPath and its Scripts" -ForegroundColor Yellow
+            Write-Host "  before it in your PATH, or use setup-dao-env.ps1 / setup-dao-env.bat (they put it first)." -ForegroundColor Yellow
+        }
+    }
 }
 catch {
     Write-Warning "Failed to set persistent environment variables: $($_.Exception.Message)"
@@ -727,9 +762,9 @@ echo (Note: These should already be set persistently, but this ensures they are 
 
 set DAOROOT=$DaoRoot
 set DAODATA=$DaoData
-set PATH=%PATH%;%DAOROOT%\bin;$protobufInstallPath\bin;$pkgConfigPath\bin;$minicondaPath;$minicondaPath\Scripts
+set PATH=$minicondaPath;$minicondaPath\Scripts;%PATH%;%DAOROOT%\bin;$protobufInstallPath\bin;$pkgConfigPath\bin;$condaLibraryPath\bin
 set PYTHONPATH=%PYTHONPATH%;%DAOROOT%\python
-set PKG_CONFIG_PATH=%PKG_CONFIG_PATH%;%DAOROOT%\lib\pkgconfig;$pkgConfigLibPath
+set PKG_CONFIG_PATH=%PKG_CONFIG_PATH%;%DAOROOT%\lib\pkgconfig;$pkgConfigLibPath;$condaLibraryPath\lib\pkgconfig
 
 echo DAO environment variables set for this session!
 echo.
@@ -762,13 +797,18 @@ Write-Host "(Note: These should already be set persistently, but this ensures th
 `$env:DAOROOT = "$DaoRoot"
 `$env:DAODATA = "$DaoData"
 
-# Add paths to current session PATH
+# Miniconda's Python first: another Python (python.org, the Store alias) has
+# neither the DAO packages nor PYTHONPATH's modules
+`$pathParts = `$env:PATH -split ';' | Where-Object { `$_ -notin @("$minicondaPath", "$minicondaPath\Scripts") }
+`$env:PATH = (@("$minicondaPath", "$minicondaPath\Scripts") + `$pathParts) -join ';'
+
+# Add paths to current session PATH (protobuf\bin before conda's Library\bin:
+# conda has another libprotobuf / protoc)
 `$pathsToAdd = @(
     "`$env:DAOROOT\bin",
     "$protobufInstallPath\bin",
     "$pkgConfigPath\bin",
-    "$minicondaPath",
-    "$minicondaPath\Scripts"
+    "$condaLibraryPath\bin"
 )
 
 foreach (`$pathToAdd in `$pathsToAdd) {
@@ -791,7 +831,8 @@ if (`$env:PYTHONPATH -notlike "*`$env:DAOROOT\python*") {
 # Set PKG_CONFIG_PATH
 `$pkgConfigPaths = @(
     "`$env:DAOROOT\lib\pkgconfig",
-    "$pkgConfigLibPath"
+    "$pkgConfigLibPath",
+    "$condaLibraryPath\lib\pkgconfig"
 )
 
 foreach (`$pkgPath in `$pkgConfigPaths) {
@@ -806,6 +847,9 @@ foreach (`$pkgPath in `$pkgConfigPaths) {
     }
 }
 
+# waf is a Python script, not a command: make it one for this session
+function global:waf { python "$wafPath" @args }
+
 Write-Host "DAO environment variables set for this PowerShell session!" -ForegroundColor Green
 Write-Host ""
 Write-Host "DAOROOT: `$env:DAOROOT" -ForegroundColor White
@@ -818,10 +862,10 @@ try {
     Write-Warning "Python not found in PATH - make sure environment setup completed successfully"
 }
 Write-Host ""
-Write-Host "To build daoBase, navigate to the source directory and run:" -ForegroundColor Yellow
-Write-Host "  python `"$wafPath`" configure --prefix=`$env:DAOROOT" -ForegroundColor Cyan
-Write-Host "  python `"$wafPath`"" -ForegroundColor Cyan
-Write-Host "  python `"$wafPath`" install" -ForegroundColor Cyan
+Write-Host "To build daoBase, navigate to the source directory and run (waf is defined by this script):" -ForegroundColor Yellow
+Write-Host "  waf configure --prefix=`$env:DAOROOT" -ForegroundColor Cyan
+Write-Host "  waf" -ForegroundColor Cyan
+Write-Host "  waf install" -ForegroundColor Cyan
 Write-Host ""
 "@
 
@@ -839,7 +883,8 @@ Write-Host "- ZeroMQ: Built from source and installed to $InstallDir\zeromq" -Fo
 Write-Host "- Protocol Buffers 3.20.0: Built from source and installed to $protobufInstallPath" -ForegroundColor White
 Write-Host "- pkg-config: Installed to $pkgConfigPath" -ForegroundColor White
 Write-Host "- Miniconda: Installed to $minicondaPath" -ForegroundColor White
-Write-Host "- Python packages: Installed (zmq, protobuf==3.20.0, astropy, etc.)" -ForegroundColor White
+Write-Host "- Python packages: Installed (numpy, zmq, protobuf==3.20.0, astropy, etc.)" -ForegroundColor White
+Write-Host "- yaml-cpp: Installed with conda to $condaLibraryPath" -ForegroundColor White
 Write-Host "- Waf 2.0.26: Downloaded to $wafPath" -ForegroundColor White
 Write-Host "- Environment variables: Set persistently for current user" -ForegroundColor White
 Write-Host "  * DAOROOT: $DaoRoot" -ForegroundColor Gray
@@ -851,11 +896,13 @@ Write-Host "   Or use the environment setup scripts:" -ForegroundColor Gray
 Write-Host "   * For PowerShell: . $setupPowerShell" -ForegroundColor Gray
 Write-Host "   * For CMD: $setupBatch" -ForegroundColor Gray
 Write-Host ""
-Write-Host "2. Navigate to your daoBase source directory and build:" -ForegroundColor White
-Write-Host "   cd path\to\daoBase\source" -ForegroundColor Cyan
-Write-Host "   python `"$wafPath`" configure --prefix=%DAOROOT%" -ForegroundColor Cyan
+Write-Host "2. Navigate to your daoBase source directory and build." -ForegroundColor White
+Write-Host "   PowerShell:" -ForegroundColor Gray
+Write-Host "   python `"$wafPath`" configure --prefix=`$env:DAOROOT" -ForegroundColor Cyan
 Write-Host "   python `"$wafPath`"" -ForegroundColor Cyan
 Write-Host "   python `"$wafPath`" install" -ForegroundColor Cyan
+Write-Host "   CMD (x64 Native Tools Command Prompt):" -ForegroundColor Gray
+Write-Host "   python `"$wafPath`" configure --prefix=%DAOROOT%" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "Environment Variables:" -ForegroundColor Green
 Write-Host "- DAOROOT and DAODATA are now set persistently in your user environment" -ForegroundColor Green

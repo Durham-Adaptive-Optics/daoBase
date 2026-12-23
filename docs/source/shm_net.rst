@@ -365,6 +365,10 @@ shows whether it runs; ``systemctl --user restart daoShmNetd`` after an upgrade.
      <key>StandardErrorPath</key><string>/tmp/daoShmNetd.log</string>
    </dict></plist>
 
+``daoShmNetdService`` writes such a file for you (log in ``~/Library/Logs/daoShmNetd.log``,
+no restart after a clean stop). ``launchctl kickstart -k gui/$(id -u)/org.dao.shmnetd``
+restarts the service after an upgrade.
+
 **At log-on, Windows**: a scheduled task of the user:
 
 .. code-block:: powershell
@@ -541,7 +545,7 @@ Platforms
 ---------
 
 * **Linux**: tested (``test/test_shm_net.py``, the benchmark, the examples).
-* **macOS**: tested. The launchd part of ``daoShmNetdService`` is not tested yet.
+* **macOS**: tested, ``daoShmNetdService`` and its launchd agent included.
 * **Windows**: ``daoShmNetd`` and ``daoNetResolve`` compile without a warning (checked by
   cross-compilation); not run yet.
 * macOS and Windows go through one small portability layer (``src/c/daoNetPlatform.h``:

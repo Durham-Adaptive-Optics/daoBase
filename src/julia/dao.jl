@@ -8,7 +8,7 @@ export  daoShmOpen, daoShmSetData, daoShmSetDataPart, daoShmSetDataPartFinalize,
 # Must match dao.h: size of the SHM name fields, and the SHM layout it describes
 const DAO_SHM_NAME_LEN = 256
 const DAO_SHM_MAGIC = 0x4D485344
-const DAO_SHM_LAYOUT_VERSION = Sys.isapple() ? 3 : 2   # macOS: 16 semaphore counters
+const DAO_SHM_LAYOUT_VERSION = Sys.isapple() ? 4 : 3   # macOS: 16 semaphore counters; 3/4: packet table
 const IMAGE_NB_SEMAPHORE = 16                          # semaphores per SHM (dao.h)
 
 const uint8_t = UInt8
@@ -90,6 +90,8 @@ end
         gpu_flags::uint32_t             # DAO_GPU_MIRROR, ...
         gpu_size::uint64_t              # Bytes allocated on the GPU
         gpu_id::uint64_t                # Id of the allocation held by daoGpuShmd
+        partCount::uint32_t             # packets in the packet table (daoShmSetPartLayout)
+        partStart::NTuple{2025, uint32_t}   # element offset of each packet (DAO_PART_MAX + 1)
     end
 else
     struct IMAGE_METADATA
@@ -125,6 +127,8 @@ else
         gpu_flags::uint32_t             # DAO_GPU_MIRROR, ...
         gpu_size::uint64_t              # Bytes allocated on the GPU
         gpu_id::uint64_t                # Id of the allocation held by daoGpuShmd
+        partCount::uint32_t             # packets in the packet table (daoShmSetPartLayout)
+        partStart::NTuple{2025, uint32_t}   # element offset of each packet (DAO_PART_MAX + 1)
     end
 end
 

@@ -228,7 +228,9 @@ def daoType2CtypesType(daoType):
 # Must match dao.h: size of the SHM name fields, and the SHM layout it describes
 DAO_SHM_NAME_LEN = 256
 DAO_SHM_MAGIC = 0x4D485344
-DAO_SHM_LAYOUT_VERSION = 3 if sys.platform == 'darwin' else 2   # macOS: 16 semaphore counters
+DAO_SHM_LAYOUT_VERSION = 4 if sys.platform == 'darwin' else 3   # macOS: 16 semaphore counters; 3/4: packet table
+DAO_PART_MAX = 2024                 # packets per frame (md.lastNbArray, daoShmSetDataPart)
+DAO_PART_WAITER = 1 << 63           # set in md.lastNbArray[k] while a reader sleeps in wait_part
 IMAGE_NB_SEMAPHORE = 16                                          # semaphores per SHM (dao.h)
 
 # Define the struct timespec structure
@@ -286,7 +288,7 @@ if sys.platform == "darwin":
             ("lastNb", ctypes.c_uint32),
             ("packetNb", ctypes.c_uint32),
             ("packetTotal", ctypes.c_uint32),
-            ("lastNbArray", ctypes.c_uint64 * 2024),
+            ("lastNbArray", ctypes.c_uint64 * DAO_PART_MAX),
             ("semCounter", ctypes.c_uint32 * IMAGE_NB_SEMAPHORE),
             ("semLogCounter", ctypes.c_uint32),
             ("fifo_size", ctypes.c_uint32),
@@ -297,7 +299,10 @@ if sys.platform == "darwin":
             ("gpu_uuid", ctypes.c_uint8 * 16),
             ("gpu_flags", ctypes.c_uint32),
             ("gpu_size", ctypes.c_uint64),
-            ("gpu_id", ctypes.c_uint64)
+            ("gpu_id", ctypes.c_uint64),
+            # packet table (daoShmSetPartLayout), see dao.h
+            ("partCount", ctypes.c_uint32),
+            ("partStart", ctypes.c_uint32 * (DAO_PART_MAX + 1))
         ]
 else:
     # Define the IMAGE_METADATA structure
@@ -332,7 +337,7 @@ else:
             ("lastNb", ctypes.c_uint32),
             ("packetNb", ctypes.c_uint32),
             ("packetTotal", ctypes.c_uint32),
-            ("lastNbArray", ctypes.c_uint64 * 2024),
+            ("lastNbArray", ctypes.c_uint64 * DAO_PART_MAX),
             ("fifo_size", ctypes.c_uint32),
             ("fifo_last_written", ctypes.c_uint32),
             # GPU payload (daoShmCreateGpu), see dao.h
@@ -341,7 +346,10 @@ else:
             ("gpu_uuid", ctypes.c_uint8 * 16),
             ("gpu_flags", ctypes.c_uint32),
             ("gpu_size", ctypes.c_uint64),
-            ("gpu_id", ctypes.c_uint64)
+            ("gpu_id", ctypes.c_uint64),
+            # packet table (daoShmSetPartLayout), see dao.h
+            ("partCount", ctypes.c_uint32),
+            ("partStart", ctypes.c_uint32 * (DAO_PART_MAX + 1))
         ]
     
 
@@ -423,6 +431,57 @@ else:
             ('gpu', ctypes.c_void_p)
         ]
 
+class DAO_SHM_INFO(ctypes.Structure):
+    """dao.h DAO_SHM_INFO: what an SHM file holds, read by daoShmInfo."""
+    _fields_ = [
+        ("name", ctypes.c_char * DAO_SHM_NAME_LEN),
+        ("naxis", ctypes.c_uint8),
+        ("atype", ctypes.c_uint8),
+        ("write", ctypes.c_uint8),
+        ("gpu", ctypes.c_uint8),
+        ("size", ctypes.c_uint32 * 3),
+        ("nelement", ctypes.c_uint64),
+        ("fifo_size", ctypes.c_uint32),
+        ("fifo_last_written", ctypes.c_uint32),
+        ("cnt0", ctypes.c_uint64),
+        ("cnt1", ctypes.c_uint64),
+        ("cnt2", ctypes.c_uint64),
+        ("atime_ns", ctypes.c_int64),
+        ("creation_time", ctypes.c_double),
+        ("nsem", ctypes.c_uint16),
+        ("nbkw", ctypes.c_uint16),
+        ("layout", ctypes.c_uint32),
+        ("gpu_flags", ctypes.c_uint32),
+        ("gpu_device", ctypes.c_int32),
+        ("gpu_size", ctypes.c_uint64),
+        ("file_size", ctypes.c_uint64),
+        ("part_count", ctypes.c_uint32),
+    ]
+
+daoLib.daoShmInfo.argtypes = [ctypes.c_char_p, ctypes.POINTER(DAO_SHM_INFO)]
+daoLib.daoShmInfo.restype = ctypes.c_int8
+
+def shm_info(path):
+    """What the SHM file at path holds, read from its header without opening it (no
+    mapping, no semaphore, no GPU attach, nothing written): a dict with name, shape,
+    dtype (numpy), naxis, atype, nelement, fifo_size, fifo_last_written, cnt0, cnt1,
+    cnt2 (of the newest frame), atime_ns, creation_time, write, gpu, gpu_flags,
+    gpu_device, gpu_size, nsem, nbkw, layout, file_size, part_count. Two calls give the update
+    rate (cnt0). None if the file is absent, still being created, or not a dao SHM.
+
+    Example: [(p, dao.shm_info(p)["shape"]) for p in glob.glob("/tmp/*.im.shm")]"""
+    info = DAO_SHM_INFO()
+    if daoLib.daoShmInfo(str(path).encode('utf-8'), ctypes.byref(info)) != 0:
+        return None
+    d = {f: getattr(info, f) for f, _ in DAO_SHM_INFO._fields_}
+    d['name'] = info.name.decode('utf-8', 'replace')
+    d['size'] = list(info.size)
+    d['shape'] = tuple(int(n) for n in info.size[:info.naxis])
+    d['dtype'] = daoType2NpType(info.atype)
+    d['write'] = bool(info.write)
+    d['gpu'] = bool(info.gpu)
+    return d
+
 class shm:
     DAO_SUCCESS = 0
     DAO_ERROR = 1
@@ -503,6 +562,50 @@ class shm:
         self.daoShmSetDataPartFinalize = daoLib.daoShmSetDataPartFinalize
         self.daoShmSetDataPartFinalize.argtypes = [ctypes.POINTER(IMAGE)]
         self.daoShmSetDataPartFinalize.restype = ctypes.c_int8
+
+        # int8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+        #                       const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
+        self.daoShmWaitPart = daoLib.daoShmWaitPart
+        self.daoShmWaitPart.argtypes = [
+            ctypes.POINTER(IMAGE),
+            ctypes.c_uint64,
+            ctypes.c_uint16,
+            ctypes.POINTER(timespec),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self.daoShmWaitPart.restype = ctypes.c_int8
+
+        # int8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
+        self.daoShmCheckPart = daoLib.daoShmCheckPart
+        self.daoShmCheckPart.argtypes = [
+            ctypes.POINTER(IMAGE),
+            ctypes.c_uint64,
+            ctypes.c_uint16,
+            ctypes.POINTER(ctypes.c_void_p)
+        ]
+        self.daoShmCheckPart.restype = ctypes.c_int8
+
+        # in-place writes: the frame being written, then announce each packet
+        self.daoShmWriteFrame = daoLib.daoShmWriteFrame
+        self.daoShmWriteFrame.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmWriteFrame.restype = ctypes.c_void_p
+        self.daoShmAnnouncePart = daoLib.daoShmAnnouncePart
+        self.daoShmAnnouncePart.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_uint16, ctypes.c_uint64]
+        self.daoShmAnnouncePart.restype = ctypes.c_int8
+
+        # packet table (where each packet of a frame is)
+        self.daoShmSetPartLayout = daoLib.daoShmSetPartLayout
+        self.daoShmSetPartLayout.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_uint32),
+                                             ctypes.c_uint32]
+        self.daoShmSetPartLayout.restype = ctypes.c_int8
+        self.daoShmSetPartLayoutUniform = daoLib.daoShmSetPartLayoutUniform
+        self.daoShmSetPartLayoutUniform.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_uint32, ctypes.c_uint32]
+        self.daoShmSetPartLayoutUniform.restype = ctypes.c_int8
+        self.daoShmGetPartRange = daoLib.daoShmGetPartRange
+        self.daoShmGetPartRange.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_uint16,
+                                            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+        self.daoShmGetPartRange.restype = ctypes.c_int8
 
 
         # int8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis, uint32_t *size,
@@ -835,6 +938,151 @@ class shm:
 
         nbVal = ctypes.c_uint32(data.size)
         result = self.daoShmSetData(ctypes.byref(self.image), cData, nbVal)
+
+    def set_data_part(self, data, position, packet_id, packet_total, frame):
+        ''' --------------------------------------------------------------
+        Write one packet of a frame (e.g. a few camera lines) without
+        publishing the frame: readers waiting on this packet (wait_part) wake
+        up, the counters and semaphores move at set_data_part_finalize().
+
+        Parameters:
+        ----------
+        - data: array of the SHM dtype, written at element offset position
+        - position: offset of the packet in the frame (elements)
+        - packet_id: packet number; readers can wait for packets below
+                     DAO_PART_MAX (2024) only
+        - packet_total: number of packets in a frame
+        - frame: frame number (from 1), the same for all packets of a frame
+        Returns DAO_SUCCESS or DAO_ERROR.
+        -------------------------------------------------------------- '''
+        if self._expected_dtype_num is not None \
+                and data.dtype.num != self._expected_dtype_num:
+            raise TypeError(
+                "set_data_part: array dtype %s does not match SHM type (dao atype %d)"
+                % (data.dtype, self.image.md.contents.atype))
+        data = np.ascontiguousarray(data)
+        return self.daoShmSetDataPart(ctypes.byref(self.image),
+                                      ctypes.cast(data.ctypes.data, ctypes.POINTER(ctypes.c_char)),
+                                      data.size, position, packet_id, packet_total, frame)
+
+    def set_data_part_finalize(self):
+        ''' Publish the frame written by set_data_part (counters, timestamp,
+        semaphores), like set_data does for a whole frame. '''
+        return self.daoShmSetDataPartFinalize(ctypes.byref(self.image))
+
+    def _part_frame(self, seg_ptr):
+        ''' Zero-copy view of the frame (FIFO slot) starting at seg_ptr '''
+        atype = self.image.md.contents.atype
+        arrayPtr = ctypes.cast(seg_ptr, ctypes.POINTER(daoType2CtypesType(atype)))
+        return np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
+
+    def check_part(self, frame, packet_id):
+        ''' --------------------------------------------------------------
+        Is packet packet_id of frame frame in the SHM? Does not wait.
+
+        Returns (result, view): result is DAO_SUCCESS, DAO_NOTREADY (not
+        written yet) or DAO_OVERWRITE (a later frame replaced it); view is a
+        zero-copy view of the whole frame holding the packet (None if not
+        DAO_SUCCESS). Call it again after copying the packet out of the view:
+        if it is no longer DAO_SUCCESS, the copy may be torn.
+        -------------------------------------------------------------- '''
+        seg_ptr = ctypes.c_void_p(None)
+        result = self.daoShmCheckPart(ctypes.byref(self.image), frame, packet_id, ctypes.byref(seg_ptr))
+        if result == self.DAO_ERROR:
+            raise ValueError("check_part: packet_id %d out of range or GPU SHM" % packet_id)
+        return (result, self._part_frame(seg_ptr) if result == self.DAO_SUCCESS else None)
+
+    def wait_part(self, frame, packet_id, timeout=None, spin_ns=0):
+        ''' --------------------------------------------------------------
+        Wait until packet packet_id of frame frame is in the SHM, to process
+        a frame while it is still being written (camera readout).
+
+        Parameters:
+        ----------
+        - frame: frame number given to set_data_part / daoShmSetDataPart
+        - packet_id: packet number
+        - timeout: seconds, None to wait forever (Ctrl+C still works)
+        - spin_ns: 0 sleeps at once (futex on Linux, a few us to wake up, no
+                   CPU), -1 spins only (lowest latency, one core at 100 %),
+                   N spins N ns then sleeps
+        Returns (result, view) as check_part, result DAO_TIMEOUT on timeout.
+        -------------------------------------------------------------- '''
+        end = None if timeout is None else time.time() + timeout
+        seg_ptr = ctypes.c_void_p(None)
+        while True:
+            # wait in slices so that Python can handle KeyboardInterrupt
+            step = 0.1 if end is None else min(0.1, max(0.0, end - time.time()))
+            ts = make_timespec_from_now(step)
+            result = self.daoShmWaitPart(ctypes.byref(self.image), frame, packet_id,
+                                         ctypes.byref(ts), spin_ns, ctypes.byref(seg_ptr))
+            if result != self.DAO_TIMEOUT or (end is not None and time.time() >= end):
+                break
+        if result == self.DAO_ERROR:
+            raise ValueError("wait_part: packet_id %d out of range or GPU SHM" % packet_id)
+        return (result, self._part_frame(seg_ptr) if result == self.DAO_SUCCESS else None)
+
+    def write_frame(self):
+        ''' Zero-copy writable view of the frame being written (the next FIFO
+        slot): compute into it, announce_part() each packet, then
+        set_data_part_finalize(). '''
+        ptr = self.daoShmWriteFrame(ctypes.byref(self.image))
+        if not ptr:
+            raise ValueError("write_frame: not on a GPU SHM")
+        return self._part_frame(ptr)
+
+    def announce_part(self, packet_id, frame):
+        ''' Announce packet packet_id of frame frame, written in place in
+        write_frame(): wakes the readers waiting for it. '''
+        return self.daoShmAnnouncePart(ctypes.byref(self.image), packet_id, frame)
+
+    def set_part_layout(self, start):
+        ''' --------------------------------------------------------------
+        Describe where each packet of a frame is (the packet table, in the SHM
+        header): packet id covers the elements [start[id], start[id+1]) of a
+        frame. Call it before writing parts, and again between two frames when
+        the geometry changes. With a table, a packet written in several
+        set_data_part calls is announced by the write that reaches its end.
+
+        Parameters:
+        ----------
+        - start: nPackets + 1 element offsets, not decreasing (an empty list
+                 removes the table)
+        Returns DAO_SUCCESS or DAO_ERROR.
+        -------------------------------------------------------------- '''
+        start = np.ascontiguousarray(start, dtype=np.uint32)
+        n = max(len(start) - 1, 0)
+        return self.daoShmSetPartLayout(ctypes.byref(self.image),
+                                        start.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), n)
+
+    def set_part_layout_uniform(self, n_packets, first_id=0):
+        ''' The packet table of a frame cut in n_packets packets of (about) the
+        same size, in order, numbered from first_id (0 or 1). '''
+        return self.daoShmSetPartLayoutUniform(ctypes.byref(self.image), n_packets, first_id)
+
+    def get_part_range(self, packet_id):
+        ''' (position, nb) of packet packet_id in a frame (the packet table), or
+        None if the SHM has no packet table. '''
+        pos = ctypes.c_uint32(0)
+        nb = ctypes.c_uint32(0)
+        result = self.daoShmGetPartRange(ctypes.byref(self.image), packet_id, ctypes.byref(pos),
+                                         ctypes.byref(nb))
+        if result == self.DAO_NOTREADY:
+            return None
+        if result != self.DAO_SUCCESS:
+            raise ValueError("get_part_range: packet %d past the packet table" % packet_id)
+        return (pos.value, nb.value)
+
+    def wait_part_range(self, frame, packet_id, timeout=None, spin_ns=0):
+        ''' --------------------------------------------------------------
+        wait_part, also giving where the packet is: (result, view, position, nb),
+        view the zero-copy whole frame and view.flat[position:position + nb] the
+        packet. result DAO_NOTREADY at once if the SHM has no packet table.
+        -------------------------------------------------------------- '''
+        rng = self.get_part_range(packet_id)
+        if rng is None:
+            return (self.DAO_NOTREADY, None, 0, 0)
+        result, view = self.wait_part(frame, packet_id, timeout=timeout, spin_ns=spin_ns)
+        return (result, view, rng[0], rng[1])
 
     def get_data_next(self, wait=False, reform=True, x=None, y=None):
         ''' --------------------------------------------------------------
@@ -1284,15 +1532,23 @@ class shm:
 
     def get_counter(self,):
         ''' --------------------------------------------------------------
-        Read the image counter from SHM
+        The counter (cnt0) of the newest frame, read by libdao
+        (daoShmGetCounter) from the mapping: under a microsecond
         -------------------------------------------------------------- '''
-        return self.get_meta_data()['cnt0']
+        if self._auto_reattach:
+            self._maybe_reattach()
+        return int(self.daoShmGetCounter(ctypes.byref(self.image)))
 
     def get_frame_id(self,):
         ''' --------------------------------------------------------------
-        Read the image counter from SHM
+        The frame ID (cnt2) of the newest frame, read from the metadata
+        libdao maps
         -------------------------------------------------------------- '''
-        return self.get_meta_data()['cnt2']
+        if self._auto_reattach:
+            self._maybe_reattach()
+        md = self.image.md
+        last = md[0].fifo_last_written
+        return int(md[last if last < md[0].fifo_size else 0].cnt2)
 
     def get_timestamp(self, ):
         md=self.get_meta_data()

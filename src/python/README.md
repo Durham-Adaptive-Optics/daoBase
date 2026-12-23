@@ -39,7 +39,11 @@ s2.close()
 `shm` also exposes `get_data_next`/`get_data_arbitrary`/`get_history` for
 walking a multi-slot (FIFO) SHM's history, `get_meta_data`/`get_counter`/
 `get_frame_id`/`get_timestamp` for metadata, and `reset_tail` to resync a
-reader that has fallen behind. See the docstrings in `daoShm.py`.
+reader that has fallen behind. `set_data_part`/`set_data_part_finalize`
+write a frame packet by packet (e.g. camera lines), and `wait_part`/
+`check_part` let a reader process each packet while the rest of the frame
+is still being written; `set_part_layout`/`get_part_range`/`wait_part_range`
+tell where each packet is in the frame. See the docstrings in `daoShm.py`.
 
 ## Example
 

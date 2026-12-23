@@ -10,15 +10,26 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=../../include/dao.h");
     println!("cargo:rerun-if-env-changed=DAOROOT");
+    println!("cargo:rerun-if-env-changed=DAO_LIB_DIR");
 
-    // Prefer an installed daoBase (`waf install`, see ../../install.sh),
-    // which sets $DAOROOT. Also add the in-tree waf build output, so this
-    // crate builds against a checkout that has only been `waf build`t.
+    // Where libdao is, in order: $DAO_LIB_DIR (waf sets it to the libdao it
+    // just built), an installed daoBase ($DAOROOT, `waf install`), the
+    // in-tree waf build output (a checkout only `waf build`t), and the lib
+    // folder next to this crate once installed ($DAOROOT/rust/dao).
+    if let Ok(dir) = env::var("DAO_LIB_DIR") {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
     if let Ok(daoroot) = env::var("DAOROOT") {
         println!("cargo:rustc-link-search=native={daoroot}/lib");
         println!("cargo:rustc-link-search=native={daoroot}/lib64");
     }
-    println!("cargo:rustc-link-search=native=../../build/src");
+    let here = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    for rel in ["../../build/src", "../../lib", "../../lib64"] {
+        let dir = here.join(rel);
+        if dir.is_dir() {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
+    }
     println!("cargo:rustc-link-lib=dylib=dao");
 
     let bindings = bindgen::Builder::default()
@@ -31,6 +42,7 @@ fn main() {
         .allowlist_type("IMAGE")
         .allowlist_type("IMAGE_METADATA")
         .allowlist_type("IMAGE_KEYWORD")
+        .allowlist_type("DAO_SHM_INFO")
         .allowlist_function("daoShm.*")
         .allowlist_function("daoSem.*")
         .allowlist_function("daoSetLogLevel")

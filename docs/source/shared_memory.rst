@@ -98,6 +98,10 @@ its data (Linux: open file description lock; Windows: ``LockFileEx``), or on mac
 file next to the SHM (``.<file>.sem<n>``). ``daoShmClaimSem`` (Python: ``shm.sem``) gives a handle's
 semaphore, ``daoShmSemInUse`` (``shm.sem_in_use(n)``) whether any reader waits on semaphore n.
 
+The semaphores are named after the SHM file: ``<name>_sem00`` .. ``<name>_sem15`` and ``<name>_semlog`` for
+``/tmp/<name>.im.shm`` (on Windows ``Local\DAO_<name>_semNN``). macOS limits semaphore names to 30 characters: there, a
+longer name becomes ``<start of name>~<hash>_semNN``, the hash of the whole name, the same in every process.
+
 A reader's semaphore is freed when its handle is closed: ``daoShmClose`` in C
 (``daoShmReleaseSem`` gives it back without closing), and in the other languages when the
 object is freed -- Python (``shm`` dropped or ``close()``), C++ (``Dao::Shm``,
@@ -151,6 +155,32 @@ Accessing timestamp data:
 
    # Get timestamp from shared memory
    timestamp = shared_mem.get_timestamp()
+
+**Without opening an SHM.** ``daoShmInfo`` reads what an SHM file holds from its header,
+with plain file reads: no mapping, no semaphore, no GPU attach, nothing written. It gives the
+name, shape, type, FIFO depth, GPU or not, the counters and write time of the newest frame
+(``DAO_SHM_INFO`` in ``dao.h``); two calls give the update rate. It is meant for lists of
+SHMs: the viewers' lists, daoShmNetd's catalogue. It returns ``DAO_NOTREADY`` for a file absent,
+still being created or truncated, and ``DAO_ERROR`` for a file that is not a dao SHM of this
+layout.
+
+.. code-block:: c
+
+   DAO_SHM_INFO info;
+   if (daoShmInfo("/tmp/shIm.im.shm", &info) == DAO_SUCCESS)
+       printf("%u x %u, atype %u, cnt0 %lu\n", info.size[0], info.size[1], info.atype, info.cnt0);
+
+.. code-block:: python
+
+   import glob, dao
+   for p in glob.glob("/tmp/*.im.shm"):
+       i = dao.shm_info(p)                  # None: not ready, or not a dao SHM
+       if i:
+           print(p, i["shape"], i["dtype"], i["cnt0"], "GPU" if i["gpu"] else "")
+
+.. code-block:: rust
+
+   let i = dao::info("/tmp/shIm.im.shm")?;  // dao::Info: shape(), dtype(), cnt0, gpu, ...
 
 Memory Layout
 ------------
@@ -326,6 +356,22 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    // Write data to shared memory (advances the FIFO automatically)
    int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image);
 
+   // Partial writes and reads (see "Partial writes and reads" below)
+   int_fast8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t position,
+                                 uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
+   int_fast8_t daoShmSetDataPartFinalize(IMAGE *image);
+   int_fast8_t daoShmWaitPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                              const struct timespec *timeout, int64_t spin_ns, void **segment_ptr);
+   int_fast8_t daoShmCheckPart(IMAGE *image, uint64_t frameNumber, uint16_t packetId, void **segment_ptr);
+   void *daoShmWriteFrame(IMAGE *image);
+   int_fast8_t daoShmAnnouncePart(IMAGE *image, uint16_t packetId, uint64_t frameNumber);
+   int_fast8_t daoShmSetPartLayout(IMAGE *image, const uint32_t *start, uint32_t nPackets);
+   int_fast8_t daoShmSetPartLayoutUniform(IMAGE *image, uint32_t nPackets, uint32_t firstId);
+   int_fast8_t daoShmGetPartRange(IMAGE *image, uint16_t packetId, uint32_t *position, uint32_t *nbVal);
+   int_fast8_t daoShmWaitPartRange(IMAGE *image, uint64_t frameNumber, uint16_t packetId,
+                                   const struct timespec *timeout, int64_t spin_ns, void **segment_ptr,
+                                   uint32_t *position, uint32_t *nbVal);
+
    // Wait for updates
    int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb);
    int_fast8_t daoShmWaitForCounter(IMAGE *image);
@@ -341,6 +387,143 @@ Both the C++ and Python interfaces are lightweight wrappers around the C library
    // Clean up
    int_fast8_t daoShmCloseShm(IMAGE *image);
 
-Additionally, the C interface provides partial write functions, which can be useful when working with packetised data over
-a network (e.g. receiving frames from GigE Vision cameras). Information on the complete C interface can be found in the
-Doxygen documentation.
+Information on the complete C interface can be found in the Doxygen documentation.
+
+Partial writes and reads
+------------------------
+
+A frame can be written in packets (camera lines, network packets) and read packet by packet while the rest of the frame is
+still being written, e.g. to process the first lines of a frame during the camera readout.
+
+The writer gives every packet its id and the frame number (the same for all the packets of a frame), then publishes the
+frame. Readers can wait for packets with an id below ``DAO_PART_MAX`` (2024); the packets past it are written but cannot be
+waited for:
+
+.. code-block:: c
+
+   for (uint16_t p = 1; p <= nPackets; p++)
+   {
+       // nbVal values at element offset position of the frame
+       daoShmSetDataPart(image, (char *)buf, nbVal, position, p, nPackets, frame);
+   }
+   daoShmSetDataPartFinalize(image);   // counters, timestamp, semaphores: the frame is complete
+
+A reader waits for each packet of the frame it processes:
+
+.. code-block:: c
+
+   void *frameStart;
+   struct timespec deadline;           // absolute, CLOCK_REALTIME, as daoShmWaitSemTimeout; NULL: forever
+   for (uint16_t p = 1; p <= nPackets; p++)
+   {
+       int r = daoShmWaitPart(image, frame, p, &deadline, spinNs, &frameStart);
+       if (r == DAO_OVERWRITE)         // the writer is already past this packet: a frame late
+       {
+           break;
+       }
+       if (r != DAO_SUCCESS)           // DAO_TIMEOUT, DAO_ERROR
+       {
+           break;
+       }
+       // frameStart: the frame (FIFO slot) holding the packet, at its own position in it
+   }
+
+``spinNs`` chooses how the reader waits:
+
+* ``0``: it sleeps at once. On Linux the thread sleeps on a futex until the writer announces the packet: a few us to wake
+  up (the scheduler), no CPU while waiting.
+* ``-1``: it spins until the packet is there (or the deadline): the lowest latency (hundreds of ns), one core at 100 %.
+* ``N`` > 0: it spins up to N ns, then sleeps as with 0. With N a bit longer than the time between two packets, the reader
+  gets the spin latency during a frame readout and uses no CPU between frames.
+
+The writer is the same in the three cases.
+
+Measured on Linux without RT priority (another process writes 30 packets 30 us apart, then pauses 1 ms between frames;
+latency from the packet write to the reader's return):
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``spinNs``
+     - median
+     - p99
+     - reader CPU
+   * - ``0`` (futex)
+     - 2.3 us
+     - 78 us
+     - 2 %
+   * - ``-1`` (spin)
+     - 0.14 us
+     - 0.85 us
+     - 100 %
+   * - ``50000`` (spin, then futex)
+     - 0.13 us
+     - 57 us
+     - 43 %
+
+With spin-then-sleep, the first packet of a frame comes after the pause between frames, when the reader already sleeps:
+it costs a futex wake-up (1 packet in 30 here, hence the p99). A writer call costs about 20 ns when no reader sleeps. The
+sleeping tails come from the scheduler: RT priority and an isolated core shorten them.
+
+``daoShmCheckPart`` gives the same answer without waiting (``DAO_NOTREADY`` if the packet is not written yet). Calling it
+again after copying a packet tells whether the writer overwrote it during the copy.
+
+Python (``set_data_part``, ``set_data_part_finalize``, ``wait_part``, ``check_part``) and Rust (``set_data_part``,
+``set_data_part_finalize``, ``wait_part``, ``check_part``) have the same functions:
+
+.. code-block:: python
+
+   res, frame_view = shm.wait_part(frame, packet, timeout=1.0, spin_ns=50000)
+   if res == shm.DAO_SUCCESS:
+       lines = frame_view[row0:row0 + 8].copy()
+
+Notes:
+
+* Without a packet table (below), a packet is announced by its first ``daoShmSetDataPart`` call of the frame: a writer
+  that writes a packet in several calls (line by line) announces it at its first line. With a table, it is announced by
+  the write that reaches its end.
+* The writer only makes a system call when a reader sleeps on the packet, never for spinning readers. On macOS and
+  Windows a sleeping reader polls (every 20 us on macOS).
+* While a reader sleeps, the top bit (``DAO_PART_WAITER``) of ``md.lastNbArray[packet]`` is set: code reading that array
+  directly masks it (``md.lastNbArray[k] & ~DAO_PART_WAITER``).
+* A SHM never written by parts holds frame number 0 for every packet: a writer starting at frame 0 makes the first
+  frame look ready before it is written. Start at 1.
+* GPU SHMs do not support partial writes, and ``daoShmNetd`` replicates whole frames only (not the packet table).
+
+Packet table
+^^^^^^^^^^^^
+
+``daoShmWaitPart`` tells *when* a packet is there, not *where* it is in the frame. The writer can describe it in the SHM
+header, once (and again between two frames when the geometry changes: ROI, lines per packet): packet ``id`` covers the
+elements ``[start[id], start[id+1])`` of the frame. Packets may have any size, be in any order in the frame, and be
+numbered from 0 or 1 (an id with nothing in it has ``start[id] == start[id+1]``).
+
+.. code-block:: c
+
+   // writer
+   uint32_t start[nPackets + 1];                      // element offsets, not decreasing
+   daoShmSetPartLayout(image, start, nPackets);       // ids 0 .. nPackets-1
+   daoShmSetPartLayoutUniform(image, 30, 1);          // or: 30 equal packets, ids 1 .. 30
+
+   // reader: the packet and where it is
+   uint32_t pos, nb;
+   int r = daoShmWaitPartRange(image, frame, id, &deadline, spinNs, &frameStart, &pos, &nb);
+   // r == DAO_NOTREADY at once: the SHM has no packet table, read whole frames
+   // the packet: elements pos .. pos + nb - 1 of frameStart
+
+A writer that computes a frame in place (a processing stage) takes the frame being written with ``daoShmWriteFrame``
+(the next FIFO slot), writes a packet into it, announces it with ``daoShmAnnouncePart(image, id, frame)`` (no copy),
+and publishes the frame with ``daoShmSetDataPartFinalize`` (Python: ``write_frame()``, ``announce_part``).
+
+``daoShmGetPartRange(image, id, &pos, &nb)`` gives the range alone (``DAO_NOTREADY``: no table), ``daoShmInfo`` the
+number of packets of the table (``part_count``). With a table, ``daoShmSetDataPart`` announces a packet when a write reaches
+its end, so a camera may write a packet line by line. A SHM without a table works as before: whole frames, or
+``daoShmWaitPart`` without positions.
+
+Python: ``shm.set_part_layout(start)``, ``shm.set_part_layout_uniform(n, first_id)``, ``shm.get_part_range(id)``
+(``None``: no table), ``shm.wait_part_range(frame, id, timeout, spin_ns)`` (``(result, view, pos, nb)``). Rust:
+``set_part_layout``, ``set_part_layout_uniform``, ``part_range`` (``Option<Range>``), ``wait_part_range``.
+
+The table is in ``IMAGE_METADATA`` (``partCount``, ``partStart``, about 8 KB per FIFO slot): SHM layout 3 (Linux, Windows),
+4 (macOS). SHMs and programs of the previous layout are refused with a message ("recreate it, or rebuild this
+program"): rebuild every program against this daoBase and recreate the SHMs.
